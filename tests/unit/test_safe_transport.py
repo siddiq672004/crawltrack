@@ -6,6 +6,7 @@ import pytest
 from crawltrack.crawler.safe_transport import (
     SafeHTTPTransport,
     SafeNetworkBackend,
+    is_public_ip,
     resolve_public_addresses,
 )
 
@@ -264,3 +265,103 @@ async def test_safe_transport_returns_successful_http_response():
     assert response.status_code == 200
     assert response.text == "hello"
     assert fake_backend.connected_hosts == ["8.8.8.8"]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "8.8.8.8",
+        "1.1.1.1",
+        "2606:4700:4700::1111",
+    ],
+)
+def test_is_public_ip_accepts_global_addresses(address):
+    assert is_public_ip(address) is True
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "not-an-ip",
+    ],
+)
+def test_is_public_ip_rejects_non_global_addresses(address):
+    assert is_public_ip(address) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+    ],
+)
+async def test_resolver_rejects_non_public_addresses(monkeypatch, address):
+    async def fake_getaddrinfo(host, port, **kwargs):
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return [
+            (
+                family,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                (address, port),
+            )
+        ]
+
+    monkeypatch.setattr(
+        "crawltrack.crawler.safe_transport.anyio.getaddrinfo",
+        fake_getaddrinfo,
+    )
+
+    with pytest.raises(ValueError, match="non-public IP"):
+        await resolve_public_addresses("example.com", 443)
+
+
+@pytest.mark.asyncio
+async def test_resolver_rejects_mixed_public_and_private_addresses(
+    monkeypatch,
+):
+    async def fake_getaddrinfo(host, port, **kwargs):
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("8.8.8.8", port),
+            ),
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("127.0.0.1", port),
+            ),
+        ]
+
+    monkeypatch.setattr(
+        "crawltrack.crawler.safe_transport.anyio.getaddrinfo",
+        fake_getaddrinfo,
+    )
+
+    with pytest.raises(ValueError, match="non-public IP"):
+        await resolve_public_addresses("example.com", 443)

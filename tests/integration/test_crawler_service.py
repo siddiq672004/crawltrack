@@ -10,6 +10,7 @@ from crawltrack.crawler import service as crawler_service
 from crawltrack.crawler.http_client import FetchResult, HTTPFetcher
 from crawltrack.crawler.rate_limiter import DomainRateLimiter
 from crawltrack.crawler.robots import RobotsChecker
+from crawltrack.crawler.safe_transport import UnsafeAddressError
 from crawltrack.crawler.service import process_next_url
 from crawltrack.parsers.html_parser import ParsedPage
 from crawltrack.storage.database import AsyncSessionFactory
@@ -251,6 +252,62 @@ async def test_process_next_url_marks_parsing_failure(
             assert queue_entry.status == "failed"
             assert queue_entry.attempts == 1
             assert queue_entry.last_error == "Simulated parsing failure"
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_process_next_url_fails_on_unsafe_page_address() -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(
+                200,
+                request=request,
+                text="User-agent: *\nDisallow:",
+            )
+
+        raise UnsafeAddressError("Hostname resolves to non-public IP address: 127.0.0.1")
+
+    try:
+        transport = httpx.MockTransport(mock_handler)
+
+        async with HTTPFetcher(
+            transport=transport,
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            result = await process_next_url(job_id, fetcher)
+
+        assert result is False
+
+        async with AsyncSessionFactory() as session:
+            queue_result = await session.execute(
+                select(CrawlJobURL)
+                .join(URL, CrawlJobURL.url_id == URL.id)
+                .where(
+                    CrawlJobURL.crawl_job_id == job_id,
+                    URL.normalized_url == seed_url,
+                )
+            )
+
+            queue_entry = queue_result.scalar_one()
+
+            assert queue_entry.status == "failed"
+            assert queue_entry.attempts == 1
+            assert queue_entry.last_error is not None
+            assert "non-public IP" in queue_entry.last_error
+            assert queue_entry.next_retry_at is None
+            assert queue_entry.lease_token is None
+            assert queue_entry.lease_expires_at is None
 
     finally:
         async with AsyncSessionFactory() as session, session.begin():
@@ -573,6 +630,55 @@ async def test_process_next_url_fails_on_oversized_robots_response() -> None:
             assert queue_entry.attempts == 1
             assert queue_entry.last_error is not None
             assert "exceeded 100 bytes" in queue_entry.last_error
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_process_next_url_fails_on_unsafe_robots_address() -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        raise UnsafeAddressError("Hostname 127.0.0.1 resolves to a non-public IP address")
+
+    try:
+        transport = httpx.MockTransport(mock_handler)
+
+        async with HTTPFetcher(
+            transport=transport,
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            result = await process_next_url(job_id, fetcher)
+
+        assert result is False
+
+        async with AsyncSessionFactory() as session:
+            queue_result = await session.execute(
+                select(CrawlJobURL)
+                .join(URL, CrawlJobURL.url_id == URL.id)
+                .where(
+                    CrawlJobURL.crawl_job_id == job_id,
+                    URL.normalized_url == seed_url,
+                )
+            )
+
+            queue_entry = queue_result.scalar_one()
+
+            assert queue_entry.status == "failed"
+            assert queue_entry.attempts == 1
+            assert queue_entry.last_error is not None
+            assert "non-public IP" in queue_entry.last_error
+            assert queue_entry.next_retry_at is None
+            assert queue_entry.lease_token is None
+            assert queue_entry.lease_expires_at is None
 
     finally:
         async with AsyncSessionFactory() as session, session.begin():

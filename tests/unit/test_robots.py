@@ -4,6 +4,7 @@ import pytest
 from crawltrack.crawler.http_client import HTTPFetcher
 from crawltrack.crawler.rate_limiter import DomainRateLimiter
 from crawltrack.crawler.robots import RobotsChecker, RobotsFetchError
+from crawltrack.crawler.safe_transport import SafeHTTPTransport, UnsafeAddressError
 
 
 @pytest.mark.asyncio
@@ -206,3 +207,46 @@ async def test_robots_redirect_limit_is_enforced() -> None:
             await checker.is_allowed("https://example.com/page")
 
     assert request_count == 6
+
+
+@pytest.mark.asyncio
+async def test_robots_redirect_to_private_ip_is_blocked() -> None:
+    blocked_hosts: list[str] = []
+
+    async def reject_private_address(host: str, port: int) -> list[str]:
+        blocked_hosts.append(host)
+        raise UnsafeAddressError(f"Hostname resolves to non-public IP: {host}")
+
+    class RedirectThenSafeTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.safe_transport = SafeHTTPTransport(
+                resolver=reject_private_address,
+            )
+
+        async def handle_async_request(
+            self,
+            request: httpx.Request,
+        ) -> httpx.Response:
+            if request.url.host == "example.com":
+                return httpx.Response(
+                    302,
+                    request=request,
+                    headers={
+                        "Location": "http://127.0.0.1/robots.txt",
+                    },
+                )
+
+            return await self.safe_transport.handle_async_request(request)
+
+        async def aclose(self) -> None:
+            await self.safe_transport.aclose()
+
+    transport = RedirectThenSafeTransport()
+
+    async with HTTPFetcher(transport=transport) as fetcher:
+        checker = RobotsChecker(fetcher)
+
+        with pytest.raises(UnsafeAddressError, match="non-public IP"):
+            await checker.is_allowed("https://example.com/page")
+
+    assert blocked_hosts == ["127.0.0.1"]

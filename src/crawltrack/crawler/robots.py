@@ -7,6 +7,7 @@ from protego import Protego
 
 from crawltrack.core.url_utils import normalize_url
 from crawltrack.crawler.http_client import HTTPFetcher
+from crawltrack.crawler.safe_transport import UnsafeAddressError
 
 ROBOTS_CACHE_TTL_SECONDS = 24 * 60 * 60
 CRAWLTRACK_USER_AGENT = "CrawlTrack"
@@ -52,6 +53,8 @@ class RobotsChecker:
         for redirect_count in range(ROBOTS_MAX_REDIRECTS + 1):
             try:
                 response = await self._fetcher.fetch_robots_txt(current_url)
+            except UnsafeAddressError:
+                raise
             except httpx.RequestError as error:
                 raise RobotsFetchError(
                     f"Could not retrieve robots.txt from {current_url}"

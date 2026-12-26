@@ -12,6 +12,7 @@ from crawltrack.crawler.http_client import (
     ResponseTooLargeError,
 )
 from crawltrack.crawler.robots import RobotsChecker, RobotsFetchError
+from crawltrack.crawler.safe_transport import UnsafeAddressError
 from crawltrack.parsers.html_parser import ParsedPage, parse_html
 from crawltrack.queue.repository import (
     LeaseLostError,
@@ -295,7 +296,18 @@ async def process_next_url(
 
     try:
         allowed = await checker.is_allowed(claimed.url)
+    except UnsafeAddressError as error:
+        try:
+            await handle_processing_failure(
+                job_id,
+                claimed.job_url_id,
+                claimed.lease_token,
+                error,
+            )
+        except LeaseLostError:
+            return False
 
+        return False
     except ResponseTooLargeError as error:
         try:
             await handle_processing_failure(

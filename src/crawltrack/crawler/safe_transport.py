@@ -20,6 +20,10 @@ type SocketOption = (
 type AddressResolver = Callable[[str, int], Awaitable[list[str]]]
 
 
+class UnsafeAddressError(ValueError):
+    """Raised when a hostname resolves to a non-public IP address."""
+
+
 def is_public_ip(address: str) -> bool:
     """Return whether an IP address is globally routable."""
     try:
@@ -52,8 +56,9 @@ async def resolve_public_addresses(host: str, port: int) -> list[str]:
     unsafe_addresses = [address for address in addresses if not is_public_ip(address)]
 
     if unsafe_addresses:
-        raise ValueError(f"Hostname {host} resolves to non-public IP addresses: {unsafe_addresses}")
-
+        raise UnsafeAddressError(
+            f"Hostname {host} resolves to non-public IP addresses: {unsafe_addresses}"
+        )
     return addresses
 
 
