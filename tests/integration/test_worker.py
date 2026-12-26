@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import delete, select
 
 from crawltrack.core.job_service import create_crawl_job_with_seed
+from crawltrack.crawler import worker as worker_service
 from crawltrack.crawler.http_client import HTTPFetcher
 from crawltrack.crawler.rate_limiter import DomainRateLimiter
 from crawltrack.crawler.robots import RobotsChecker
@@ -468,3 +469,58 @@ async def test_replacement_worker_recovers_crashed_worker(
         async with AsyncSessionFactory() as session, session.begin():
             await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
             await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_run_workers_cancels_other_workers_on_unexpected_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failure_waiting = asyncio.Event()
+    other_worker_started = asyncio.Event()
+    other_worker_cancelled = asyncio.Event()
+
+    async def fake_process_next_url(
+        *args: object,
+        **kwargs: object,
+    ) -> bool | None:
+        if not failure_waiting.is_set():
+            failure_waiting.set()
+            await other_worker_started.wait()
+            raise RuntimeError("Unexpected worker failure")
+
+        other_worker_started.set()
+
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            other_worker_cancelled.set()
+            raise
+
+        return None
+
+    monkeypatch.setattr(
+        worker_service,
+        "process_next_url",
+        fake_process_next_url,
+    )
+
+    async with HTTPFetcher(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, request=request)),
+        rate_limiter=DomainRateLimiter(min_interval=0),
+    ) as fetcher:
+        checker = RobotsChecker(fetcher)
+
+        with pytest.raises(ExceptionGroup) as exc_info:
+            await run_workers(
+                uuid.uuid4(),
+                worker_count=2,
+                fetcher=fetcher,
+                robots_checker=checker,
+                idle_poll_interval=0.01,
+            )
+
+    assert len(exc_info.value.exceptions) == 1
+    assert isinstance(exc_info.value.exceptions[0], RuntimeError)
+    assert str(exc_info.value.exceptions[0]) == "Unexpected worker failure"
+    assert other_worker_started.is_set()
+    assert other_worker_cancelled.is_set()
