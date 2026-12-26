@@ -1,5 +1,6 @@
 import asyncio
 import signal
+from collections.abc import Callable
 from uuid import UUID
 
 import pytest
@@ -309,6 +310,76 @@ async def test_run_crawl_job_can_pause_and_resume(
             assert worker_calls == expected_calls
 
     finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id))
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_run_crawl_job_pauses_after_shutdown_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_url = "https://cli-shutdown-signal-test.example/"
+
+    worker_started = asyncio.Event()
+    release_worker = asyncio.Event()
+    registered_handlers: dict[signal.Signals, Callable[[], None]] = {}
+
+    async def waiting_run_workers(**kwargs: object) -> int:
+        stop_event = kwargs["stop_event"]
+        assert isinstance(stop_event, asyncio.Event)
+
+        worker_started.set()
+        await release_worker.wait()
+
+        assert stop_event.is_set()
+        return 1
+
+    monkeypatch.setattr(cli_module, "run_workers", waiting_run_workers)
+
+    loop = asyncio.get_running_loop()
+
+    def fake_add_signal_handler(
+        sig: signal.Signals,
+        callback: Callable[[], None],
+    ) -> None:
+        registered_handlers[sig] = callback
+
+    def fake_remove_signal_handler(sig: signal.Signals) -> bool:
+        return True
+
+    monkeypatch.setattr(loop, "add_signal_handler", fake_add_signal_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", fake_remove_signal_handler)
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    worker_task = asyncio.create_task(run_crawl_job(job_id))
+
+    try:
+        await asyncio.wait_for(worker_started.wait(), timeout=5)
+
+        assert signal.SIGTERM in registered_handlers
+
+        registered_handlers[signal.SIGTERM]()
+
+        release_worker.set()
+        await asyncio.wait_for(worker_task, timeout=5)
+
+        async with AsyncSessionFactory() as session:
+            stored_job = await session.get(CrawlJob, job_id)
+
+            assert stored_job is not None
+            assert stored_job.status == "paused"
+
+    finally:
+        release_worker.set()
+
+        if not worker_task.done():
+            await worker_task
+
         async with AsyncSessionFactory() as session, session.begin():
             await session.execute(delete(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id))
             await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
