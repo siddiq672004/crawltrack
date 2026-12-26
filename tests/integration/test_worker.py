@@ -261,6 +261,21 @@ async def test_worker_finishes_active_url_after_shutdown_requested() -> None:
             )
 
             await asyncio.wait_for(fetch_started.wait(), timeout=5)
+
+            async with AsyncSessionFactory() as session:
+                entries_result = await session.execute(
+                    select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
+                )
+                entries = entries_result.scalars().all()
+
+                running_entries = [entry for entry in entries if entry.status == "running"]
+                pending_entries = [entry for entry in entries if entry.status == "pending"]
+
+                assert len(running_entries) == 1
+                assert running_entries[0].attempts == 1
+                assert running_entries[0].lease_token is not None
+                assert len(pending_entries) == 1
+
             stop_event.set()
             release_fetch.set()
             processed_count = await asyncio.wait_for(worker_task, timeout=5)
@@ -339,7 +354,6 @@ async def test_replacement_worker_recovers_crashed_worker(
         ) as fetcher:
             checker = RobotsChecker(fetcher)
 
-            # Worker 1 claims the URL but gets cancelled during fetching.
             worker1_task = asyncio.create_task(
                 run_worker(
                     job_id,
@@ -356,7 +370,6 @@ async def test_replacement_worker_recovers_crashed_worker(
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(worker1_task, timeout=5)
 
-            # Confirm that the interrupted URL still has an active lease.
             async with AsyncSessionFactory() as session:
                 entry = await session.scalar(
                     select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
@@ -369,20 +382,17 @@ async def test_replacement_worker_recovers_crashed_worker(
 
                 job_url_id = entry.id
 
-            # Simulate the lease expiring without waiting 120 seconds.
             async with AsyncSessionFactory() as session, session.begin():
                 entry = await session.get(CrawlJobURL, job_url_id)
 
                 assert entry is not None
                 entry.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
 
-            # Make the recovered retry immediately eligible in this test.
             monkeypatch.setattr(
                 "crawltrack.queue.repository.INITIAL_RETRY_DELAY_SECONDS",
                 0,
             )
 
-            # Worker 2 recovers the expired lease and completes the URL.
             processed_count = await run_worker(
                 job_id,
                 fetcher,
