@@ -97,7 +97,7 @@ CrawlTrack follows a modular monolith architecture.
 ### 1. Clone the repository
 
 ```bash
-git clone <YOUR_GITHUB_REPOSITORY_URL>
+git clone https://github.com/siddiq672004/crawltrack.git
 cd crawltrack
 ```
 
