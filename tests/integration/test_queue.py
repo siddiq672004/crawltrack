@@ -17,6 +17,7 @@ from crawltrack.queue.repository import (
     schedule_retry,
 )
 from crawltrack.storage.database import engine
+from crawltrack.storage.models import CrawlJobURL
 
 
 @pytest_asyncio.fixture
@@ -207,6 +208,67 @@ async def test_recover_expired_lease(
     assert claimed.next_retry_at > datetime.now(UTC)
     assert claimed.lease_token is None
     assert claimed.lease_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_another_worker_recovers_expired_lease() -> None:
+    seed_url = "https://replacement-worker-test.example.com"
+
+    async with AsyncSession(engine, expire_on_commit=False) as setup_session:
+        job = await create_crawl_job_with_seed(setup_session, seed_url)
+        await setup_session.commit()
+        job_id = job.id
+
+    try:
+        # Worker 1 claims the URL and then crashes.
+        async with AsyncSession(engine, expire_on_commit=False) as worker1:
+            claimed = await claim_next_url(worker1, job_id)
+
+            assert claimed is not None
+            assert claimed.lease_token is not None
+
+            job_url_id = claimed.id
+            old_lease_token = claimed.lease_token
+
+            claimed.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            await worker1.commit()
+
+        # Worker 2 detects and recovers the expired lease.
+        async with AsyncSession(engine, expire_on_commit=False) as worker2:
+            next_claim = await claim_next_url(worker2, job_id)
+
+            assert next_claim is None
+
+            recovered = await worker2.get(
+                CrawlJobURL,
+                job_url_id,
+            )
+
+            assert recovered is not None
+            assert recovered.status == "pending"
+            assert recovered.last_error == "Worker lease expired"
+            assert recovered.lease_token is None
+            assert recovered.lease_expires_at is None
+            assert recovered.next_retry_at is not None
+
+            await worker2.commit()
+
+        async with AsyncSession(engine, expire_on_commit=False) as worker1:
+            with pytest.raises(LeaseLostError, match="URL is no longer running"):
+                await mark_url_completed(
+                    worker1,
+                    job_url_id,
+                    old_lease_token,
+                )
+
+    finally:
+        async with AsyncSession(engine) as cleanup_session:
+            from crawltrack.storage.models import CrawlJob
+
+            test_job = await cleanup_session.get(CrawlJob, job_id)
+            if test_job is not None:
+                await cleanup_session.delete(test_job)
+                await cleanup_session.commit()
 
 
 @pytest.mark.asyncio
