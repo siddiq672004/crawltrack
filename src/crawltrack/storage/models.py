@@ -21,7 +21,7 @@ class CrawlJob(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'running', 'completed', 'failed')",
+            "status IN ('pending', 'running', 'paused', 'completed', 'failed')",
             name="ck_crawl_jobs_status",
         ),
     )

@@ -54,7 +54,8 @@ async def refresh_crawl_job_status(
     active_count = counts.get("pending", 0) + counts.get("running", 0)
 
     if active_count > 0:
-        job.status = "running"
+        if job.status != "paused":
+            job.status = "running"
     elif counts.get("failed", 0) > 0:
         job.status = "failed"
     else:

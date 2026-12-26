@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import signal
 from uuid import UUID
 
 from sqlalchemy import select
@@ -125,6 +126,25 @@ async def show_job_urls(job_id: UUID) -> None:
             print("-" * 50)
 
 
+def install_shutdown_handlers(
+    stop_event: asyncio.Event,
+) -> tuple[asyncio.AbstractEventLoop, list[signal.Signals]]:
+    """Register signals that request graceful worker shutdown."""
+
+    loop = asyncio.get_running_loop()
+    registered_signals: list[signal.Signals] = []
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            continue
+
+        registered_signals.append(sig)
+
+    return loop, registered_signals
+
+
 async def run_crawl_job(job_id: UUID) -> None:
     """Execute a crawl job using the worker pool."""
 
@@ -137,20 +157,38 @@ async def run_crawl_job(job_id: UUID) -> None:
         if job is None:
             raise SystemExit("Error: Crawl job not found.")
 
-        if job.status != "pending":
+        if job.status not in {"pending", "paused"}:
             raise SystemExit(f"Error: Cannot start job with status '{job.status}'.")
 
         job.status = "running"
 
-    async with HTTPFetcher() as fetcher:
-        robots_checker = RobotsChecker(fetcher)
+    stop_event = asyncio.Event()
+    loop, registered_signals = install_shutdown_handlers(stop_event)
 
-        processed_count = await run_workers(
-            job_id=job_id,
-            worker_count=3,
-            fetcher=fetcher,
-            robots_checker=robots_checker,
-        )
+    try:
+        async with HTTPFetcher() as fetcher:
+            robots_checker = RobotsChecker(fetcher)
+
+            processed_count = await run_workers(
+                job_id=job_id,
+                worker_count=3,
+                fetcher=fetcher,
+                robots_checker=robots_checker,
+                stop_event=stop_event,
+            )
+    finally:
+        for sig in registered_signals:
+            loop.remove_signal_handler(sig)
+
+    if stop_event.is_set():
+        async with AsyncSessionFactory() as session, session.begin():
+            result = await session.execute(
+                select(CrawlJob).where(CrawlJob.id == job_id).with_for_update()
+            )
+            job = result.scalar_one()
+
+            if job.status == "running":
+                job.status = "paused"
 
     print("Crawl execution finished.")
     print(f"Processed URLs: {processed_count}")

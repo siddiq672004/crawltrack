@@ -1,3 +1,5 @@
+import asyncio
+import signal
 from uuid import UUID
 
 import pytest
@@ -123,6 +125,22 @@ async def test_run_crawl_job_executes_worker_pool(
         return 1
 
     monkeypatch.setattr(cli_module, "run_workers", fake_run_workers)
+    loop = asyncio.get_running_loop()
+    registered_signals: list[signal.Signals] = []
+    removed_signals: list[signal.Signals] = []
+
+    def fake_add_signal_handler(
+        sig: signal.Signals,
+        callback: object,
+    ) -> None:
+        registered_signals.append(sig)
+
+    def fake_remove_signal_handler(sig: signal.Signals) -> bool:
+        removed_signals.append(sig)
+        return True
+
+    monkeypatch.setattr(loop, "add_signal_handler", fake_add_signal_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", fake_remove_signal_handler)
 
     async with AsyncSessionFactory() as session, session.begin():
         job = await create_crawl_job_with_seed(session, seed_url)
@@ -139,6 +157,11 @@ async def test_run_crawl_job_executes_worker_pool(
         assert len(worker_calls) == 1
         assert worker_calls[0]["job_id"] == job_id
         assert worker_calls[0]["worker_count"] == 3
+        assert registered_signals == [signal.SIGINT, signal.SIGTERM]
+        assert removed_signals == registered_signals
+        stop_event = worker_calls[0]["stop_event"]
+        assert isinstance(stop_event, asyncio.Event)
+        assert not stop_event.is_set()
 
         async with AsyncSessionFactory() as session:
             stored_job = await session.get(CrawlJob, job_id)
@@ -146,6 +169,129 @@ async def test_run_crawl_job_executes_worker_pool(
             assert stored_job is not None
             assert stored_job.status == "running"
     finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id))
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_shutdown_handlers_set_stop_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    registered_handlers = {}
+
+    def fake_add_signal_handler(
+        sig: signal.Signals,
+        callback: object,
+    ) -> None:
+        registered_handlers[sig] = callback
+
+    monkeypatch.setattr(loop, "add_signal_handler", fake_add_signal_handler)
+
+    stop_event = asyncio.Event()
+
+    returned_loop, registered_signals = cli_module.install_shutdown_handlers(stop_event)
+
+    assert returned_loop is loop
+    assert signal.SIGINT in registered_signals
+    assert signal.SIGTERM in registered_signals
+
+    registered_handlers[signal.SIGTERM]()
+    assert stop_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_run_crawl_job_can_pause_and_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_url = "https://cli-pause-resume-test.example/"
+    worker_calls = 0
+
+    async def fake_run_workers(**kwargs: object) -> int:
+        nonlocal worker_calls
+        worker_calls += 1
+
+        stop_event = kwargs["stop_event"]
+        assert isinstance(stop_event, asyncio.Event)
+
+        stop_event.set()
+        return 1
+
+    monkeypatch.setattr(cli_module, "run_workers", fake_run_workers)
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    try:
+        for expected_calls in (1, 2):
+            await run_crawl_job(job_id)
+
+            async with AsyncSessionFactory() as session:
+                stored_job = await session.get(CrawlJob, job_id)
+
+                assert stored_job is not None
+                assert stored_job.status == "paused"
+
+            assert worker_calls == expected_calls
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id))
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_run_crawl_job_rejects_concurrent_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_url = "https://cli-concurrent-start-test.example/"
+    worker_started = asyncio.Event()
+    release_worker = asyncio.Event()
+    worker_calls = 0
+
+    async def fake_run_workers(**kwargs: object) -> int:
+        nonlocal worker_calls
+        worker_calls += 1
+        worker_started.set()
+        await release_worker.wait()
+        return 1
+
+    monkeypatch.setattr(cli_module, "run_workers", fake_run_workers)
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    first_run = asyncio.create_task(run_crawl_job(job_id))
+
+    try:
+        await asyncio.wait_for(worker_started.wait(), timeout=10)
+
+        with pytest.raises(SystemExit, match="Cannot start job"):
+            await run_crawl_job(job_id)
+
+        assert worker_calls == 1
+
+        async with AsyncSessionFactory() as session:
+            stored_job = await session.get(CrawlJob, job_id)
+            assert stored_job is not None
+            assert stored_job.status == "running"
+
+        release_worker.set()
+        await first_run
+
+        assert worker_calls == 1
+
+    finally:
+        release_worker.set()
+
+        if not first_run.done():
+            await first_run
+
         async with AsyncSessionFactory() as session, session.begin():
             await session.execute(delete(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id))
             await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))

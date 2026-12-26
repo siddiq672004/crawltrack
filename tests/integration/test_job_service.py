@@ -139,3 +139,24 @@ async def test_concurrent_workers_refresh_same_job_status() -> None:
             await session.execute(
                 delete(URL).where(URL.normalized_url.in_([seed_url, *worker_urls]))
             )
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_paused_job(
+    db_session: AsyncSession,
+) -> None:
+    job = await create_crawl_job_with_seed(
+        db_session,
+        "https://example.com/",
+    )
+
+    job.status = "paused"
+    await db_session.flush()
+
+    updated_status = await refresh_crawl_job_status(
+        db_session,
+        job.id,
+    )
+
+    assert updated_status == "paused"
+    assert job.status == "paused"
