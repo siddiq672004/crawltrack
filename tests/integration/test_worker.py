@@ -111,7 +111,14 @@ async def test_multiple_workers_process_same_job() -> None:
             url_record = await register_url(session, url)
             await add_url_to_job(session, job_id, url_record.id)
 
-    def mock_handler(request: httpx.Request) -> httpx.Response:
+    active_fetches = 0
+    max_active_fetches = 0
+    two_fetches_started = asyncio.Event()
+    release_fetches = asyncio.Event()
+
+    async def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_fetches, max_active_fetches
+
         if request.url.path == "/robots.txt":
             return httpx.Response(
                 200,
@@ -119,28 +126,69 @@ async def test_multiple_workers_process_same_job() -> None:
                 text="User-agent: *\nAllow: /",
             )
 
-        return httpx.Response(
-            200,
-            request=request,
-            headers={"Content-Type": "text/html"},
-            text="<html><head><title>Test</title></head><body>Page</body></html>",
-        )
+        active_fetches += 1
+        max_active_fetches = max(max_active_fetches, active_fetches)
+
+        if active_fetches >= 2:
+            two_fetches_started.set()
+
+        try:
+            await release_fetches.wait()
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"Content-Type": "text/html"},
+                text="<html><head><title>Test</title></head><body>Page</body></html>",
+            )
+        finally:
+            active_fetches -= 1
+
+    class BlockingMockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(
+            self,
+            request: httpx.Request,
+        ) -> httpx.Response:
+            return await mock_handler(request)
 
     try:
         async with HTTPFetcher(
-            transport=httpx.MockTransport(mock_handler),
+            transport=BlockingMockTransport(),
             rate_limiter=DomainRateLimiter(min_interval=0),
         ) as fetcher:
             checker = RobotsChecker(fetcher)
 
-            processed_count = await run_workers(
-                job_id,
-                worker_count=3,
-                fetcher=fetcher,
-                robots_checker=checker,
-                idle_poll_interval=0.01,
+            workers_task = asyncio.create_task(
+                run_workers(
+                    job_id,
+                    worker_count=3,
+                    fetcher=fetcher,
+                    robots_checker=checker,
+                    idle_poll_interval=0.01,
+                )
             )
 
+            try:
+                await asyncio.wait_for(
+                    two_fetches_started.wait(),
+                    timeout=5,
+                )
+                assert max_active_fetches >= 2
+
+                release_fetches.set()
+
+                processed_count = await asyncio.wait_for(
+                    workers_task,
+                    timeout=10,
+                )
+            finally:
+                release_fetches.set()
+
+                if not workers_task.done():
+                    workers_task.cancel()
+                    await asyncio.gather(
+                        workers_task,
+                        return_exceptions=True,
+                    )
         assert processed_count == 4
 
         async with AsyncSessionFactory() as session:
