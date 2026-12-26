@@ -139,6 +139,7 @@ dependencies = [
     { name = "alembic" },
     { name = "beautifulsoup4" },
     { name = "fastapi" },
+    { name = "httpcore" },
     { name = "httpx" },
     { name = "protego" },
     { name = "psycopg", extra = ["binary", "pool"] },
@@ -149,7 +150,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "httpx2" },
     { name = "mypy" },
     { name = "pytest" },
@@ -162,7 +162,8 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.20.1" },
     { name = "beautifulsoup4", specifier = ">=4.15.0" },
     { name = "fastapi", specifier = ">=0.168.5" },
-    { name = "httpx", specifier = ">=0.29.0" },
+    { name = "httpcore", specifier = ">=1.0.9,<1.1.0" },
+    { name = "httpx", specifier = ">=0.29.0,<0.30.0" },
     { name = "protego", specifier = ">=0.7.0" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.3.11" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
@@ -172,7 +173,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.29.0" },
     { name = "httpx2", specifier = ">=2.18.2" },
     { name = "mypy" },
     { name = "pytest" },
