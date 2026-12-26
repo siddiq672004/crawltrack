@@ -1,0 +1,266 @@
+import socket
+
+import httpcore
+import pytest
+
+from crawltrack.crawler.safe_transport import (
+    SafeHTTPTransport,
+    SafeNetworkBackend,
+    resolve_public_addresses,
+)
+
+
+@pytest.mark.asyncio
+async def test_resolve_public_addresses_returns_public_ips(monkeypatch):
+    async def fake_getaddrinfo(host, port, **kwargs):
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("8.8.8.8", port),
+            ),
+            (
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("2606:4700:4700::1111", port, 0, 0),
+            ),
+        ]
+
+    monkeypatch.setattr(
+        "crawltrack.crawler.safe_transport.anyio.getaddrinfo",
+        fake_getaddrinfo,
+    )
+
+    result = await resolve_public_addresses("example.com", 443)
+
+    assert result == ["8.8.8.8", "2606:4700:4700::1111"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_public_addresses_rejects_private_ip(monkeypatch):
+    async def fake_getaddrinfo(host, port, **kwargs):
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("8.8.8.8", port),
+            ),
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("192.168.1.10", port),
+            ),
+        ]
+
+    monkeypatch.setattr(
+        "crawltrack.crawler.safe_transport.anyio.getaddrinfo",
+        fake_getaddrinfo,
+    )
+
+    with pytest.raises(ValueError, match="non-public IP"):
+        await resolve_public_addresses("example.com", 443)
+
+
+@pytest.mark.asyncio
+async def test_resolve_public_addresses_rejects_empty_results(monkeypatch):
+    async def fake_getaddrinfo(host, port, **kwargs):
+        return []
+
+    monkeypatch.setattr(
+        "crawltrack.crawler.safe_transport.anyio.getaddrinfo",
+        fake_getaddrinfo,
+    )
+
+    with pytest.raises(OSError, match="No IP addresses"):
+        await resolve_public_addresses("example.com", 443)
+
+
+@pytest.mark.asyncio
+async def test_resolve_public_addresses_handles_dns_failure(monkeypatch):
+    async def fake_getaddrinfo(host, port, **kwargs):
+        raise OSError("DNS unavailable")
+
+    monkeypatch.setattr(
+        "crawltrack.crawler.safe_transport.anyio.getaddrinfo",
+        fake_getaddrinfo,
+    )
+
+    with pytest.raises(OSError, match="DNS resolution failed"):
+        await resolve_public_addresses("example.com", 443)
+
+
+class FakeStream(httpcore.AsyncNetworkStream):
+    def __init__(self, response: bytes = b"") -> None:
+        self.response = response
+
+    async def read(self, max_bytes, timeout=None):
+        response = self.response
+        self.response = b""
+        return response
+
+    async def write(self, buffer, timeout=None):
+        return None
+
+    async def aclose(self):
+        return None
+
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        return self
+
+    def get_extra_info(self, info):
+        return None
+
+
+class FakeBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self, stream: FakeStream | None = None) -> None:
+        self.connected_hosts: list[str] = []
+        self.stream = stream or FakeStream()
+
+    async def connect_tcp(
+        self,
+        host,
+        port,
+        timeout=None,
+        local_address=None,
+        socket_options=None,
+    ):
+        self.connected_hosts.append(host)
+        return self.stream
+
+    async def connect_unix_socket(
+        self,
+        path,
+        timeout=None,
+        socket_options=None,
+    ):
+        raise NotImplementedError
+
+    async def sleep(self, seconds):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_backend_connects_to_validated_ip_not_hostname():
+    fake_backend = FakeBackend()
+
+    async def fake_resolver(host, port):
+        assert host == "example.com"
+        assert port == 443
+        return ["8.8.8.8"]
+
+    backend = SafeNetworkBackend(
+        network_backend=fake_backend,
+        resolver=fake_resolver,
+    )
+
+    await backend.connect_tcp("example.com", 443)
+
+    assert fake_backend.connected_hosts == ["8.8.8.8"]
+
+
+@pytest.mark.asyncio
+async def test_backend_never_connects_when_resolver_rejects_private_ip():
+    fake_backend = FakeBackend()
+
+    async def unsafe_resolver(host, port):
+        raise ValueError("Non-public IP address")
+
+    backend = SafeNetworkBackend(
+        network_backend=fake_backend,
+        resolver=unsafe_resolver,
+    )
+
+    with pytest.raises(ValueError, match="Non-public IP"):
+        await backend.connect_tcp("example.com", 443)
+
+    assert fake_backend.connected_hosts == []
+
+
+import httpx
+
+
+@pytest.mark.asyncio
+async def test_safe_transport_rejects_private_ip_before_connection():
+    fake_backend = FakeBackend()
+
+    async def unsafe_resolver(host, port):
+        raise ValueError("Hostname resolves to non-public IP")
+
+    transport = SafeHTTPTransport(
+        network_backend=fake_backend,
+        resolver=unsafe_resolver,
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(ValueError, match="non-public IP"):
+            await client.get("https://example.com/")
+
+    assert fake_backend.connected_hosts == []
+
+
+@pytest.mark.asyncio
+async def test_safe_transport_uses_validated_ip():
+    fake_backend = FakeBackend()
+
+    async def fake_resolver(host, port):
+        assert host == "example.com"
+        return ["8.8.8.8"]
+
+    transport = SafeHTTPTransport(
+        network_backend=fake_backend,
+        resolver=fake_resolver,
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await client.get("http://example.com/")
+
+    assert fake_backend.connected_hosts == ["8.8.8.8"]
+
+
+@pytest.mark.asyncio
+async def test_backend_converts_dns_failure_to_connect_error():
+    fake_backend = FakeBackend()
+
+    async def failing_resolver(host, port):
+        raise OSError("DNS unavailable")
+
+    backend = SafeNetworkBackend(
+        network_backend=fake_backend,
+        resolver=failing_resolver,
+    )
+
+    with pytest.raises(httpcore.ConnectError, match="DNS resolution failed"):
+        await backend.connect_tcp("example.com", 443)
+
+    assert fake_backend.connected_hosts == []
+
+
+@pytest.mark.asyncio
+async def test_safe_transport_returns_successful_http_response():
+    response_bytes = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello"
+
+    fake_backend = FakeBackend(stream=FakeStream(response=response_bytes))
+
+    async def fake_resolver(host, port):
+        return ["8.8.8.8"]
+
+    transport = SafeHTTPTransport(
+        network_backend=fake_backend,
+        resolver=fake_resolver,
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await client.get("http://example.com/")
+
+    assert response.status_code == 200
+    assert response.text == "hello"
+    assert fake_backend.connected_hosts == ["8.8.8.8"]
