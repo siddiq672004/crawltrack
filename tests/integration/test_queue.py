@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -88,8 +89,10 @@ async def test_concurrent_workers_claim_different_urls() -> None:
             AsyncSession(engine, expire_on_commit=False) as worker1,
             AsyncSession(engine, expire_on_commit=False) as worker2,
         ):
-            first_claim = await claim_next_url(worker1, job_id)
-            second_claim = await claim_next_url(worker2, job_id)
+            first_claim, second_claim = await asyncio.gather(
+                claim_next_url(worker1, job_id),
+                claim_next_url(worker2, job_id),
+            )
 
             assert first_claim is not None
             assert second_claim is not None
