@@ -1083,3 +1083,73 @@ async def test_process_next_url_cancels_processing_when_lease_is_lost(
         async with AsyncSessionFactory() as session, session.begin():
             await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
             await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_process_next_url_cancels_processing_on_heartbeat_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    processing_started = asyncio.Event()
+    processing_cancelled = asyncio.Event()
+
+    async def fake_process_claimed_url(*args: object, **kwargs: object) -> bool:
+        processing_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            processing_cancelled.set()
+            raise
+        return False
+
+    async def fake_maintain_url_lease(_claimed: object) -> None:
+        await processing_started.wait()
+        raise RuntimeError("Database connection lost during heartbeat")
+
+    monkeypatch.setattr(
+        crawler_service,
+        "process_claimed_url",
+        fake_process_claimed_url,
+    )
+    monkeypatch.setattr(
+        crawler_service,
+        "maintain_url_lease",
+        fake_maintain_url_lease,
+    )
+
+    try:
+        async with HTTPFetcher(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, request=request)),
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            with pytest.raises(
+                RuntimeError,
+                match="Database connection lost during heartbeat",
+            ):
+                await process_next_url(job_id, fetcher)
+
+        assert processing_started.is_set()
+        assert processing_cancelled.is_set()
+
+        async with AsyncSessionFactory() as session:
+            queue_entry = await session.scalar(
+                select(CrawlJobURL).where(
+                    CrawlJobURL.crawl_job_id == job_id,
+                )
+            )
+
+            assert queue_entry is not None
+            assert queue_entry.status == "running"
+            assert queue_entry.lease_token is not None
+            assert queue_entry.lease_expires_at is not None
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
