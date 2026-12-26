@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -292,3 +293,120 @@ async def test_worker_finishes_active_url_after_shutdown_requested() -> None:
             await session.execute(
                 delete(URL).where(URL.normalized_url.in_([seed_url, pending_url]))
             )
+
+
+@pytest.mark.asyncio
+async def test_replacement_worker_recovers_crashed_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    fetch_started = asyncio.Event()
+    page_fetch_count = 0
+
+    async def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal page_fetch_count
+
+        if request.url.path == "/robots.txt":
+            return httpx.Response(
+                200,
+                request=request,
+                text="User-agent: *\nAllow: /",
+            )
+
+        page_fetch_count += 1
+
+        if page_fetch_count == 1:
+            fetch_started.set()
+            await asyncio.Event().wait()
+
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"Content-Type": "text/html"},
+            text="<html><head><title>Recovered</title></head><body>Page</body></html>",
+        )
+
+    try:
+        async with HTTPFetcher(
+            transport=httpx.MockTransport(mock_handler),
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            checker = RobotsChecker(fetcher)
+
+            # Worker 1 claims the URL but gets cancelled during fetching.
+            worker1_task = asyncio.create_task(
+                run_worker(
+                    job_id,
+                    fetcher,
+                    checker,
+                    idle_poll_interval=0.01,
+                )
+            )
+
+            await asyncio.wait_for(fetch_started.wait(), timeout=5)
+
+            worker1_task.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(worker1_task, timeout=5)
+
+            # Confirm that the interrupted URL still has an active lease.
+            async with AsyncSessionFactory() as session:
+                entry = await session.scalar(
+                    select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
+                )
+
+                assert entry is not None
+                assert entry.status == "running"
+                assert entry.attempts == 1
+                assert entry.lease_token is not None
+
+                job_url_id = entry.id
+
+            # Simulate the lease expiring without waiting 120 seconds.
+            async with AsyncSessionFactory() as session, session.begin():
+                entry = await session.get(CrawlJobURL, job_url_id)
+
+                assert entry is not None
+                entry.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+            # Make the recovered retry immediately eligible in this test.
+            monkeypatch.setattr(
+                "crawltrack.queue.repository.INITIAL_RETRY_DELAY_SECONDS",
+                0,
+            )
+
+            # Worker 2 recovers the expired lease and completes the URL.
+            processed_count = await run_worker(
+                job_id,
+                fetcher,
+                checker,
+                idle_poll_interval=0.01,
+            )
+
+        assert processed_count == 1
+        assert page_fetch_count == 2
+
+        async with AsyncSessionFactory() as session:
+            job = await session.get(CrawlJob, job_id)
+            entry = await session.get(CrawlJobURL, job_url_id)
+
+            assert job is not None
+            assert job.status == "completed"
+
+            assert entry is not None
+            assert entry.status == "completed"
+            assert entry.attempts == 2
+            assert entry.lease_token is None
+            assert entry.lease_expires_at is None
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
