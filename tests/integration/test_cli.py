@@ -176,6 +176,38 @@ async def test_run_crawl_job_executes_worker_pool(
 
 
 @pytest.mark.asyncio
+async def test_run_crawl_job_pauses_after_worker_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_url = "https://cli-worker-failure-test.example/"
+
+    async def failing_run_workers(**kwargs: object) -> int:
+        raise RuntimeError("Simulated worker failure")
+
+    monkeypatch.setattr(cli_module, "run_workers", failing_run_workers)
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    try:
+        with pytest.raises(RuntimeError, match="Simulated worker failure"):
+            await run_crawl_job(job_id)
+
+        async with AsyncSessionFactory() as session:
+            stored_job = await session.get(CrawlJob, job_id)
+
+            assert stored_job is not None
+            assert stored_job.status == "paused"
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id))
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
 async def test_shutdown_handlers_set_stop_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
