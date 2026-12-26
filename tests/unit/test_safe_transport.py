@@ -101,6 +101,9 @@ async def test_resolve_public_addresses_handles_dns_failure(monkeypatch):
 class FakeStream(httpcore.AsyncNetworkStream):
     def __init__(self, response: bytes = b"") -> None:
         self.response = response
+        self.tls_server_hostname: str | None = None
+        self.tls_check_hostname: bool | None = None
+        self.tls_verify_mode: int | None = None
 
     async def read(self, max_bytes, timeout=None):
         response = self.response
@@ -114,6 +117,9 @@ class FakeStream(httpcore.AsyncNetworkStream):
         return None
 
     async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        self.tls_server_hostname = server_hostname
+        self.tls_check_hostname = ssl_context.check_hostname
+        self.tls_verify_mode = ssl_context.verify_mode
         return self
 
     def get_extra_info(self, info):
@@ -265,6 +271,34 @@ async def test_safe_transport_returns_successful_http_response():
     assert response.status_code == 200
     assert response.text == "hello"
     assert fake_backend.connected_hosts == ["8.8.8.8"]
+
+
+@pytest.mark.asyncio
+async def test_safe_transport_preserves_tls_hostname_and_verification():
+    response_bytes = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello"
+
+    fake_stream = FakeStream(response=response_bytes)
+    fake_backend = FakeBackend(stream=fake_stream)
+
+    async def fake_resolver(host, port):
+        assert host == "example.com"
+        assert port == 443
+        return ["8.8.8.8"]
+
+    transport = SafeHTTPTransport(
+        network_backend=fake_backend,
+        resolver=fake_resolver,
+    )
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await client.get("https://example.com/")
+
+    assert response.status_code == 200
+    assert response.text == "hello"
+    assert fake_backend.connected_hosts == ["8.8.8.8"]
+    assert fake_stream.tls_server_hostname == "example.com"
+    assert fake_stream.tls_check_hostname is True
+    assert fake_stream.tls_verify_mode == 2  # ssl.CERT_REQUIRED
 
 
 @pytest.mark.parametrize(

@@ -3,7 +3,6 @@ import socket
 import httpx
 import pytest
 
-# from crawltrack.crawler.http_client import HTTPFetcher
 from crawltrack.crawler.http_client import HTTPFetcher, ResponseTooLargeError
 from crawltrack.crawler.rate_limiter import DomainRateLimiter
 
