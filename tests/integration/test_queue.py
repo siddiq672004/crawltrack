@@ -254,8 +254,9 @@ async def test_another_worker_recovers_expired_lease() -> None:
             assert recovered.lease_expires_at is None
             assert recovered.next_retry_at is not None
 
-            await worker2.commit()
+            recovered.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
 
+            await worker2.commit()
         async with AsyncSession(engine, expire_on_commit=False) as worker1:
             with pytest.raises(LeaseLostError, match="URL is no longer running"):
                 await mark_url_completed(
@@ -263,6 +264,43 @@ async def test_another_worker_recovers_expired_lease() -> None:
                     job_url_id,
                     old_lease_token,
                 )
+        async with AsyncSession(engine, expire_on_commit=False) as worker2:
+            replacement_claim = await claim_next_url(worker2, job_id)
+
+            assert replacement_claim is not None
+            assert replacement_claim.id == job_url_id
+            assert replacement_claim.status == "running"
+            assert replacement_claim.attempts == 2
+            assert replacement_claim.lease_token is not None
+            assert replacement_claim.lease_token != old_lease_token
+
+            new_lease_token = replacement_claim.lease_token
+
+            await worker2.commit()
+        async with AsyncSession(engine, expire_on_commit=False) as worker1:
+            with pytest.raises(LeaseLostError, match="Worker does not own"):
+                await mark_url_completed(
+                    worker1,
+                    job_url_id,
+                    old_lease_token,
+                )
+
+        async with AsyncSession(engine, expire_on_commit=False) as worker2:
+            await mark_url_completed(
+                worker2,
+                job_url_id,
+                new_lease_token,
+            )
+
+            completed = await worker2.get(CrawlJobURL, job_url_id)
+
+            assert completed is not None
+            assert completed.status == "completed"
+            assert completed.attempts == 2
+            assert completed.lease_token is None
+            assert completed.lease_expires_at is None
+
+            await worker2.commit()
 
     finally:
         async with AsyncSession(engine) as cleanup_session:
