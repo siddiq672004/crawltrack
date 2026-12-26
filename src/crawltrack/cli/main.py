@@ -176,6 +176,19 @@ async def run_crawl_job(job_id: UUID) -> None:
                 robots_checker=robots_checker,
                 stop_event=stop_event,
             )
+    except asyncio.CancelledError as error:
+        try:
+            async with AsyncSessionFactory() as session, session.begin():
+                result = await session.execute(
+                    select(CrawlJob).where(CrawlJob.id == job_id).with_for_update()
+                )
+                job = result.scalar_one_or_none()
+
+                if job is not None and job.status == "running":
+                    job.status = "paused"
+        except Exception as recovery_error:  # noqa: BLE001
+            error.add_note(f"Could not pause crawl job after cancellation: {recovery_error!r}")
+        raise
     except Exception as error:
         try:
             async with AsyncSessionFactory() as session, session.begin():
