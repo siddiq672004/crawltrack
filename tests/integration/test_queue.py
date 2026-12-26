@@ -13,6 +13,7 @@ from crawltrack.queue.repository import (
     mark_url_completed,
     mark_url_failed,
     mark_url_skipped,
+    renew_url_lease,
     schedule_retry,
 )
 from crawltrack.storage.database import engine
@@ -452,3 +453,81 @@ async def test_mark_url_skipped_rejects_empty_reason(
         )
 
     assert claimed.status == "running"
+
+
+@pytest.mark.asyncio
+async def test_renew_url_lease_extends_valid_lease(
+    db_session: AsyncSession,
+) -> None:
+    job = await create_crawl_job_with_seed(
+        db_session,
+        "https://renew-lease-test.example.com",
+    )
+
+    claimed = await claim_next_url(db_session, job.id)
+
+    assert claimed is not None
+    assert claimed.lease_token is not None
+    assert claimed.lease_expires_at is not None
+
+    original_expiry = claimed.lease_expires_at
+
+    renewed = await renew_url_lease(
+        db_session,
+        claimed.id,
+        claimed.lease_token,
+    )
+
+    assert renewed is True
+    await db_session.refresh(claimed)
+
+    assert claimed.lease_expires_at > original_expiry
+
+
+@pytest.mark.asyncio
+async def test_renew_url_lease_rejects_wrong_token(
+    db_session: AsyncSession,
+) -> None:
+    job = await create_crawl_job_with_seed(
+        db_session,
+        "https://wrong-renew-token.example.com",
+    )
+
+    claimed = await claim_next_url(db_session, job.id)
+
+    assert claimed is not None
+    assert claimed.lease_token is not None
+
+    renewed = await renew_url_lease(
+        db_session,
+        claimed.id,
+        uuid.uuid4(),
+    )
+
+    assert renewed is False
+
+
+@pytest.mark.asyncio
+async def test_renew_url_lease_rejects_expired_lease(
+    db_session: AsyncSession,
+) -> None:
+    job = await create_crawl_job_with_seed(
+        db_session,
+        "https://expired-renew-lease.example.com",
+    )
+
+    claimed = await claim_next_url(db_session, job.id)
+
+    assert claimed is not None
+    assert claimed.lease_token is not None
+
+    claimed.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    await db_session.flush()
+
+    renewed = await renew_url_lease(
+        db_session,
+        claimed.id,
+        claimed.lease_token,
+    )
+
+    assert renewed is False

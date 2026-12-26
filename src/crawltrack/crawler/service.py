@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from dataclasses import dataclass
 from urllib.parse import urljoin
@@ -21,6 +22,7 @@ from crawltrack.queue.repository import (
     mark_url_completed,
     mark_url_failed,
     mark_url_skipped,
+    renew_url_lease,
     schedule_retry,
 )
 from crawltrack.storage.database import AsyncSessionFactory
@@ -89,6 +91,7 @@ async def fetch_claimed_url(
 
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 MAX_REDIRECTS = 10
+LEASE_RENEW_INTERVAL_SECONDS = 40
 
 
 class RobotsDisallowedRedirect(RuntimeError):
@@ -267,15 +270,29 @@ async def handle_processing_failure(
         await refresh_crawl_job_status(session, job_id)
 
 
-async def process_next_url(
+async def maintain_url_lease(claimed: ClaimedURL) -> None:
+    """Keep a claimed URL lease alive until processing finishes."""
+
+    while True:
+        await asyncio.sleep(LEASE_RENEW_INTERVAL_SECONDS)
+
+        async with AsyncSessionFactory() as session, session.begin():
+            renewed = await renew_url_lease(
+                session,
+                claimed.job_url_id,
+                claimed.lease_token,
+            )
+
+        if not renewed:
+            raise LeaseLostError("Worker lost ownership of URL lease")
+
+
+async def process_claimed_url(
     job_id: uuid.UUID,
     fetcher: HTTPFetcher,
+    claimed: ClaimedURL,
     robots_checker: RobotsChecker | None = None,
-) -> bool | None:
-    claimed = await claim_url(job_id)
-
-    if claimed is None:
-        return None
+) -> bool:
 
     if not is_same_origin(claimed.url, claimed.seed_url):
         try:
@@ -451,3 +468,54 @@ async def process_next_url(
         return False
 
     return True
+
+
+async def process_next_url(
+    job_id: uuid.UUID,
+    fetcher: HTTPFetcher,
+    robots_checker: RobotsChecker | None = None,
+) -> bool | None:
+    """Claim a URL and process it while maintaining its lease."""
+
+    claimed = await claim_url(job_id)
+
+    if claimed is None:
+        return None
+
+    processing_task = asyncio.create_task(
+        process_claimed_url(
+            job_id,
+            fetcher,
+            claimed,
+            robots_checker,
+        )
+    )
+
+    heartbeat_task = asyncio.create_task(maintain_url_lease(claimed))
+
+    try:
+        done, _ = await asyncio.wait(
+            {processing_task, heartbeat_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if processing_task in done:
+            return processing_task.result()
+
+        heartbeat_task.result()
+
+        raise RuntimeError("URL lease heartbeat stopped unexpectedly")
+
+    except LeaseLostError:
+        return False
+
+    finally:
+        for task in (processing_task, heartbeat_task):
+            if not task.done():
+                task.cancel()
+
+        await asyncio.gather(
+            processing_task,
+            heartbeat_task,
+            return_exceptions=True,
+        )

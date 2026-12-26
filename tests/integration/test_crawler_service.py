@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -5,7 +6,10 @@ import httpx
 import pytest
 from sqlalchemy import delete, select
 
-from crawltrack.core.job_service import create_crawl_job_with_seed
+from crawltrack.core.job_service import (
+    create_crawl_job_with_seed,
+    refresh_crawl_job_status,
+)
 from crawltrack.crawler import service as crawler_service
 from crawltrack.crawler.http_client import FetchResult, HTTPFetcher
 from crawltrack.crawler.rate_limiter import DomainRateLimiter
@@ -13,6 +17,7 @@ from crawltrack.crawler.robots import RobotsChecker
 from crawltrack.crawler.safe_transport import UnsafeAddressError
 from crawltrack.crawler.service import process_next_url
 from crawltrack.parsers.html_parser import ParsedPage
+from crawltrack.queue.repository import LeaseLostError
 from crawltrack.storage.database import AsyncSessionFactory
 from crawltrack.storage.models import (
     URL,
@@ -21,6 +26,7 @@ from crawltrack.storage.models import (
     Page,
     PageSnapshot,
 )
+from crawltrack.storage.repositories import add_url_to_job, register_url
 
 
 @pytest.mark.asyncio
@@ -30,7 +36,6 @@ async def test_process_next_url_success() -> None:
     seed_url = f"https://{test_id}.example.com/"
     discovered_url = f"https://{test_id}.example.com/about"
 
-    # Create and commit a real crawl job.
     async with AsyncSessionFactory() as session, session.begin():
         job = await create_crawl_job_with_seed(
             session,
@@ -59,10 +64,7 @@ async def test_process_next_url_success() -> None:
         )
 
     try:
-        # Use a mock HTTP response instead of the real internet.
         transport = httpx.MockTransport(mock_handler)
-
-        # async with HTTPFetcher(transport=transport) as fetcher:
         async with HTTPFetcher(
             transport=transport,
             rate_limiter=DomainRateLimiter(min_interval=0),
@@ -71,10 +73,10 @@ async def test_process_next_url_success() -> None:
 
         assert result is True
         async with AsyncSessionFactory() as session:
-            job = await session.get(CrawlJob, job_id)
+            job_result = await session.get(CrawlJob, job_id)
 
-            assert job is not None
-            assert job.status == "running"
+            assert job_result is not None
+            assert job_result.status == "running"
 
             discovered_result = await session.execute(
                 select(URL).where(URL.normalized_url == discovered_url)
@@ -89,7 +91,6 @@ async def test_process_next_url_success() -> None:
         assert second_result is True
 
         async with AsyncSessionFactory() as session:
-            # Verify the queue entry was completed.
             queue_result = await session.execute(
                 select(CrawlJobURL)
                 .join(URL, CrawlJobURL.url_id == URL.id)
@@ -101,8 +102,8 @@ async def test_process_next_url_success() -> None:
 
             queue_entry = queue_result.scalar_one()
             assert queue_entry.status == "completed"
-            job_result = await session.execute(select(CrawlJob).where(CrawlJob.id == job_id))
-            saved_job = job_result.scalar_one()
+            saved_job_result = await session.execute(select(CrawlJob).where(CrawlJob.id == job_id))
+            saved_job = saved_job_result.scalar_one()
             assert saved_job.status == "completed"
 
             url_result = await session.execute(select(URL).where(URL.normalized_url == seed_url))
@@ -702,8 +703,8 @@ async def test_process_next_url_skips_out_of_scope_queue_url() -> None:
         seed_queue_entry = seed_queue_result.scalar_one()
         seed_queue_entry.status = "completed"
 
-        external_record = await crawler_service.register_url(session, external_url)
-        await crawler_service.add_url_to_job(session, job_id, external_record.id)
+        external_record = await register_url(session, external_url)
+        await add_url_to_job(session, job_id, external_record.id)
 
     requested_urls: list[str] = []
 
@@ -774,14 +775,14 @@ async def test_expired_final_lease_fails_parent_job() -> None:
         assert result is None
 
         async with AsyncSessionFactory() as session:
-            job = await session.get(CrawlJob, job_id)
+            job_result = await session.get(CrawlJob, job_id)
             queue_entry_result = await session.execute(
                 select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
             )
             queue_entry = queue_entry_result.scalar_one()
 
-            assert job is not None
-            assert job.status == "failed"
+            assert job_result is not None
+            assert job_result.status == "failed"
             assert queue_entry.status == "failed"
             assert queue_entry.lease_token is None
             assert queue_entry.lease_expires_at is None
@@ -818,14 +819,14 @@ async def test_expired_lease_schedules_retry_and_keeps_job_running() -> None:
         assert result is None
 
         async with AsyncSessionFactory() as session:
-            job = await session.get(CrawlJob, job_id)
+            job_result = await session.get(CrawlJob, job_id)
             queue_result = await session.execute(
                 select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
             )
             queue_entry = queue_result.scalar_one()
 
-            assert job is not None
-            assert job.status == "running"
+            assert job_result is not None
+            assert job_result.status == "running"
             assert queue_entry.status == "pending"
             assert queue_entry.attempts == 1
             assert queue_entry.next_retry_at is not None
@@ -849,8 +850,8 @@ async def test_failed_url_does_not_fail_job_with_pending_urls() -> None:
         job = await create_crawl_job_with_seed(session, seed_url)
         job_id = job.id
 
-        pending_record = await crawler_service.register_url(session, pending_url)
-        await crawler_service.add_url_to_job(session, job_id, pending_record.id)
+        pending_record = await register_url(session, pending_url)
+        await add_url_to_job(session, job_id, pending_record.id)
 
         queue_result = await session.execute(
             select(CrawlJobURL)
@@ -867,13 +868,13 @@ async def test_failed_url_does_not_fail_job_with_pending_urls() -> None:
 
     try:
         async with AsyncSessionFactory() as session, session.begin():
-            await crawler_service.refresh_crawl_job_status(session, job_id)
+            await refresh_crawl_job_status(session, job_id)
 
         async with AsyncSessionFactory() as session:
-            job = await session.get(CrawlJob, job_id)
+            job_result = await session.get(CrawlJob, job_id)
 
-            assert job is not None
-            assert job.status == "running"
+            assert job_result is not None
+            assert job_result.status == "running"
             async with AsyncSessionFactory() as session, session.begin():
                 pending_result = await session.execute(
                     select(CrawlJobURL)
@@ -886,13 +887,13 @@ async def test_failed_url_does_not_fail_job_with_pending_urls() -> None:
                 pending_entry = pending_result.scalar_one()
                 pending_entry.status = "failed"
 
-                await crawler_service.refresh_crawl_job_status(session, job_id)
+                await refresh_crawl_job_status(session, job_id)
 
             async with AsyncSessionFactory() as session:
-                job = await session.get(CrawlJob, job_id)
+                job_result = await session.get(CrawlJob, job_id)
 
-                assert job is not None
-                assert job.status == "failed"
+                assert job_result is not None
+                assert job_result.status == "failed"
 
     finally:
         async with AsyncSessionFactory() as session, session.begin():
@@ -921,13 +922,162 @@ async def test_job_completes_when_all_urls_are_skipped() -> None:
 
     try:
         async with AsyncSessionFactory() as session, session.begin():
-            await crawler_service.refresh_crawl_job_status(session, job_id)
+            await refresh_crawl_job_status(session, job_id)
 
         async with AsyncSessionFactory() as session:
-            job = await session.get(CrawlJob, job_id)
+            job_result = await session.get(CrawlJob, job_id)
 
-            assert job is not None
-            assert job.status == "completed"
+            assert job_result is not None
+            assert job_result.status == "completed"
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_maintain_url_lease_renews_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    try:
+        claimed = await crawler_service.claim_url(job_id)
+        assert claimed is not None
+
+        async with AsyncSessionFactory() as session:
+            queue_entry = await session.get(
+                CrawlJobURL,
+                claimed.job_url_id,
+            )
+            assert queue_entry is not None
+            original_expiry = queue_entry.lease_expires_at
+            assert original_expiry is not None
+
+        monkeypatch.setattr(
+            crawler_service,
+            "LEASE_RENEW_INTERVAL_SECONDS",
+            0.01,
+        )
+
+        heartbeat = asyncio.create_task(crawler_service.maintain_url_lease(claimed))
+
+        await asyncio.sleep(0.05)
+
+        heartbeat.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await heartbeat
+
+        async with AsyncSessionFactory() as session:
+            queue_entry = await session.get(
+                CrawlJobURL,
+                claimed.job_url_id,
+            )
+
+            assert queue_entry is not None
+            assert queue_entry.lease_expires_at is not None
+            assert queue_entry.lease_expires_at > original_expiry
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_maintain_url_lease_detects_lost_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    try:
+        claimed = await crawler_service.claim_url(job_id)
+        assert claimed is not None
+
+        # Simulate another worker taking ownership.
+        async with AsyncSessionFactory() as session, session.begin():
+            queue_entry = await session.get(
+                CrawlJobURL,
+                claimed.job_url_id,
+            )
+            assert queue_entry is not None
+            queue_entry.lease_token = uuid.uuid4()
+
+        monkeypatch.setattr(
+            crawler_service,
+            "LEASE_RENEW_INTERVAL_SECONDS",
+            0.01,
+        )
+
+        with pytest.raises(LeaseLostError):
+            await crawler_service.maintain_url_lease(claimed)
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
+async def test_process_next_url_cancels_processing_when_lease_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+
+    processing_started = asyncio.Event()
+    processing_cancelled = asyncio.Event()
+
+    async def fake_process_claimed_url(*args: object, **kwargs: object) -> bool:
+        processing_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            processing_cancelled.set()
+            raise
+        return False
+
+    async def fake_maintain_url_lease(_claimed: object) -> None:
+        await processing_started.wait()
+        raise LeaseLostError("Worker lost ownership of URL lease")
+
+    monkeypatch.setattr(
+        crawler_service,
+        "process_claimed_url",
+        fake_process_claimed_url,
+    )
+    monkeypatch.setattr(
+        crawler_service,
+        "maintain_url_lease",
+        fake_maintain_url_lease,
+    )
+
+    try:
+        async with HTTPFetcher(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, request=request)),
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            result = await process_next_url(job_id, fetcher)
+
+        assert result is False
+        assert processing_started.is_set()
+        assert processing_cancelled.is_set()
 
     finally:
         async with AsyncSessionFactory() as session, session.begin():

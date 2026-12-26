@@ -1,7 +1,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crawltrack.storage.models import CrawlJobURL
@@ -34,10 +34,39 @@ async def get_owned_running_url(
     if job_url.lease_token != lease_token:
         raise LeaseLostError("Worker does not own this URL lease")
 
-    if job_url.lease_expires_at is None or job_url.lease_expires_at <= datetime.now(UTC):
+    database_time = await session.scalar(select(func.clock_timestamp()))
+
+    if (
+        database_time is None
+        or job_url.lease_expires_at is None
+        or job_url.lease_expires_at <= database_time
+    ):
         raise LeaseLostError("URL lease has expired")
 
     return job_url
+
+
+async def renew_url_lease(
+    session: AsyncSession,
+    job_url_id: uuid.UUID,
+    lease_token: uuid.UUID,
+) -> bool:
+    """Extend a URL lease only when the worker still owns a valid lease."""
+
+    statement = (
+        update(CrawlJobURL)
+        .where(
+            CrawlJobURL.id == job_url_id,
+            CrawlJobURL.status == "running",
+            CrawlJobURL.lease_token == lease_token,
+            CrawlJobURL.lease_expires_at > func.clock_timestamp(),
+        )
+        .values(lease_expires_at=func.clock_timestamp() + timedelta(seconds=LEASE_DURATION_SECONDS))
+        .returning(CrawlJobURL.id)
+    )
+
+    result = await session.execute(statement)
+    return result.scalar_one_or_none() is not None
 
 
 async def claim_next_url(
@@ -71,7 +100,12 @@ async def claim_next_url(
     job_url.status = "running"
     job_url.attempts += 1
     job_url.lease_token = uuid.uuid4()
-    job_url.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_DURATION_SECONDS)
+    database_time = await session.scalar(select(func.clock_timestamp()))
+
+    if database_time is None:
+        raise RuntimeError("Could not retrieve database time")
+
+    job_url.lease_expires_at = database_time + timedelta(seconds=LEASE_DURATION_SECONDS)
     job_url.next_retry_at = None
 
     await session.flush()
@@ -198,7 +232,7 @@ async def recover_expired_leases(
         .where(
             CrawlJobURL.crawl_job_id == job_id,
             CrawlJobURL.status == "running",
-            CrawlJobURL.lease_expires_at <= func.now(),
+            CrawlJobURL.lease_expires_at <= func.clock_timestamp(),
         )
         .order_by(CrawlJobURL.lease_expires_at)
         .with_for_update(skip_locked=True)
