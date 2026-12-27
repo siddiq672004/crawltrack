@@ -272,6 +272,44 @@ Run static type checking:
 uv run mypy src
 ```
 
+## Performance Benchmarking
+
+CrawlTrack includes a worker-throughput benchmark that measures URL processing performance using a real PostgreSQL-backed queue and a mocked HTTP transport.
+
+Run the benchmark:
+
+```bash
+uv run python benchmarks/benchmark_workers.py --urls 1000 --workers 1 2 3 5 --runs 3
+```
+
+The benchmark measures:
+
+- **Throughput:** Successfully completed URLs per second.
+- **Average latency:** Mean time spent processing a URL.
+- **P50 latency:** Median URL processing time.
+- **P95 latency:** 95th-percentile URL processing time.
+
+### Benchmark Results
+
+Results from a local synthetic benchmark using 1,000 URLs and 3 repetitions per worker configuration:
+
+| Workers | Throughput (URLs/sec) | Average latency (ms) | P50 (ms) | P95 (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 46.56 | 21.47 | 20.53 | 30.23 |
+| 2 | 69.41 | 28.66 | 27.50 | 38.59 |
+| 3 | 69.61 | 40.03 | 37.99 | 55.24 |
+| 5 | 72.50 | 63.79 | 62.10 | 83.50 |
+
+### Methodology and Limitations
+
+- Uses PostgreSQL for actual queue operations, worker coordination, and persistence.
+- Uses HTTPX `MockTransport` to serve synthetic HTML pages without external network requests.
+- Disables per-domain request delays for benchmarking.
+- Excludes job setup and cleanup time from crawl duration.
+- Reports the median of three benchmark runs for each worker configuration.
+
+These results represent local synthetic workloads, not production internet-crawling performance. Actual throughput depends on network latency, target-server response times, database resources, and rate limits. Increasing worker count can improve throughput while also increasing processing latency.
+
 ## Database Migrations
 
 Create a migration after changing database models:
