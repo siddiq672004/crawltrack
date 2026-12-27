@@ -13,7 +13,13 @@ CrawlTrack discovers and fetches web pages, extracts useful HTML metadata, detec
 - Robots.txt compliance using Protego
 - Per-domain request rate limiting
 - Retry handling with exponential backoff
-- Worker leases and expired-lease recovery
+- Worker leases, heartbeat renewal, and expired-lease recovery
+- Concurrent queue claiming using PostgreSQL row-level locking
+- Crawl job pause and resume
+- Graceful worker shutdown
+- SSRF mitigation through public-IP validation
+- Maximum HTTP response size of 5 MiB
+- Contextual logging for crawl and worker operations
 - Redirect validation and scope enforcement
 - HTML title, description, heading, and link extraction
 - SHA-256-based content change detection
@@ -46,39 +52,43 @@ CrawlTrack discovers and fetches web pages, extracts useful HTML metadata, detec
 CrawlTrack follows a modular monolith architecture.
 
 ```text
-                 CLI / REST API
-                       |
-                       v
-                  Job Service
-                       |
-                       v
-                PostgreSQL Queue
-                       |
-                       v
-                 Worker Pool
-                       |
-             +---------+---------+
-             |         |         |
-             v         v         v
-          HTTP      Robots    Rate Limiter
-          Fetcher   Checker
-             |
-             v
-         HTML Parser
-             |
-             v
-      Change Detection
-             |
-             v
-       Page Snapshots
-             |
-             v
-         PostgreSQL
+             CLI / REST API
+                    |
+                    v
+               Job Service
+                    |
+                    v
+             PostgreSQL Queue <---------+
+                    |                    |
+                    v                    |
+               Worker Pool               |
+                    |                    |
+                    v                    |
+          URL Scope Validation           |
+                    |                    |
+                    v                    |
+             Robots Checker              |
+                    |                    |
+                    v                    |
+          Rate-Limited HTTP Fetcher      |
+                    |                    |
+                    v                    |
+               HTML Parser               |
+                  /     \                |
+                 /       \               |
+                v         v              |
+ Change Detection  Discovered Links -----+
+                  |
+                  v
+           PostgreSQL Storage
+           (Pages & Snapshots)
 ```
+
+Links discovered during parsing are normalized and added to the PostgreSQL queue, where workers can claim them for processing.
 
 ### Main components
 
-- **API:** Creates, starts, and inspects crawl jobs.
+- **API:** Creates, starts, pauses, resumes, and inspects crawl jobs through REST endpoints.
 - **CLI:** Provides terminal commands for job management.
 - **Queue:** Manages URL states, retry scheduling, and worker leases.
 - **Workers:** Process URLs concurrently and coordinate crawling.
@@ -86,12 +96,30 @@ CrawlTrack follows a modular monolith architecture.
 - **Parser:** Extracts metadata and discovers links.
 - **Storage:** Persists jobs, URLs, pages, and historical snapshots.
 
+### URL Processing Lifecycle
+
+A crawl job starts with a seed URL. CrawlTrack normalizes the URL and creates a persistent queue entry. An available worker atomically claims the entry from PostgreSQL and receives a lease that establishes ownership.
+
+Each worker follows this process:
+
+1. **Claim:** The worker claims the next eligible URL from PostgreSQL using row-level locking with `FOR UPDATE SKIP LOCKED`. A lease identifies the worker that owns the URL.
+2. **Validate:** The crawler checks the URL's scope and robots.txt rules before making an HTTP request.
+3. **Fetch:** HTTPX retrieves the page through a safety-checked transport. Redirects are validated, and response size is limited.
+4. **Parse:** BeautifulSoup extracts page metadata and discovers links within the allowed origin.
+5. **Detect changes:** CrawlTrack calculates a SHA-256 content hash and compares it with the previously stored page content.
+6. **Persist:** Page information, newly discovered URLs, and historical snapshots are saved to PostgreSQL.
+7. **Recover failures:** Temporary failures are retried with exponential backoff. Worker leases allow expired work to be recovered if a worker stops unexpectedly.
+
+Workers process multiple URLs asynchronously. Completed URLs are not fetched again merely because a paused job is resumed; the remaining pending URLs are processed.
+
 ## Getting Started
 
 ### Prerequisites
 
-- Python 3.12
+- Python 3.12 (can be installed using uv)
+- uv for Python dependency and environment management
 - Docker Desktop with WSL2 integration, or Docker Engine
+- Docker Compose v2
 - Git
 
 ### 1. Clone the repository
@@ -118,6 +146,15 @@ Create a `.env` file in the project root:
 CRAWLTRACK_DATABASE_URL=postgresql+psycopg://crawltrack:your_password@localhost:5432/crawltrack
 POSTGRES_PASSWORD=your_password
 ```
+
+| Variable | Purpose |
+|---|---|
+| `CRAWLTRACK_DATABASE_URL` | PostgreSQL connection URL used by the application and Alembic migrations. |
+| `POSTGRES_PASSWORD` | Password used to initialize the PostgreSQL container. |
+
+Replace `your_password` with the same password in both variables.
+
+Never commit the `.env` file or database credentials to version control.
 
 ### 4. Start PostgreSQL
 
@@ -194,8 +231,12 @@ Available endpoints:
 | GET | `/health` | Health check |
 | POST | `/jobs` | Create a crawl job |
 | GET | `/jobs/{job_id}` | Retrieve job details |
-| POST | `/jobs/{job_id}/run` | Start a crawl job |
-| GET | `/jobs/{job_id}/urls` | List job URLs |
+| POST | `/jobs/{job_id}/run` | Start a pending crawl job |
+| POST | `/jobs/{job_id}/pause` | Pause a running crawl job |
+| POST | `/jobs/{job_id}/resume` | Resume a paused crawl job |
+| GET | `/jobs/{job_id}/urls` | List URLs associated with a job |
+
+Crawl jobs can be paused and resumed without restarting completed work. When a job is paused, workers stop claiming new URLs while already-running URL processing is allowed to finish. Resuming the job processes the remaining pending URLs.
 
 Example request:
 
@@ -216,19 +257,19 @@ uv run pytest -q
 Run linting:
 
 ```bash
-uv run ruff check src tests
+uv run ruff check src tests migrations
 ```
 
 Check formatting:
 
 ```bash
-uv run ruff format --check src tests
+uv run ruff format --check src tests migrations
 ```
 
 Run static type checking:
 
 ```bash
-uv run mypy src/crawltrack
+uv run mypy src
 ```
 
 ## Database Migrations
@@ -251,21 +292,39 @@ Check the current migration:
 uv run alembic current
 ```
 
-## Design Considerations
+## Queue Reliability
 
-- **Concurrency:** PostgreSQL row-level locking and worker leases help prevent multiple workers from processing the same queue entry simultaneously.
-- **Reliability:** Retry scheduling and expired-lease recovery help recover work after temporary failures or worker interruptions.
-- **Change detection:** SHA-256 hashes identify changes in fetched page content.
-- **Crawl scope:** Crawling is restricted to the seed URL's origin, and robots.txt rules are checked before fetching.
-- **Persistence:** Crawl jobs, queue entries, pages, and snapshots are stored in PostgreSQL.
+CrawlTrack uses a persistent PostgreSQL-backed queue with the following mechanisms:
+
+- **Atomic claiming:** `FOR UPDATE SKIP LOCKED` allows concurrent workers to claim different queue entries.
+- **Worker leases:** Each claimed URL receives a unique lease token with a 120-second expiration.
+- **Heartbeat renewal:** Active workers renew their leases every 40 seconds.
+- **Retry handling:** Retryable failures use exponential backoff with an initial delay of 5 seconds and a maximum of 3 attempts.
+- **Expired-lease recovery:** Abandoned queue entries become eligible for recovery.
+- **Ownership validation:** Workers cannot update queue entries using stale or expired lease tokens.
+
+These mechanisms support concurrent processing and failure recovery without guaranteeing exactly-once execution.
+
+## Crawler Security
+
+CrawlTrack processes potentially untrusted URLs and implements several safeguards:
+
+- **SSRF mitigation:** Rejects connections to non-public IP addresses, including private and loopback addresses.
+- **Scope enforcement:** Restricts crawling to the seed URL's exact origin.
+- **Redirect validation:** Checks redirect destinations before following them.
+- **Response-size limits:** Restricts HTTP response bodies to 5 MiB.
+- **Robots.txt compliance:** Checks crawling permissions before fetching pages.
+- **Rate limiting:** Controls request frequency per domain.
+
+These safeguards reduce crawling risks but do not constitute a comprehensive security audit.
 
 ## Current Limitations
 
 - Worker execution through FastAPI background tasks is in-process and is not a durable external job system.
-- Worker leases do not currently have heartbeat renewal.
+- Active-job tracking is process-local and does not coordinate multiple application instances.
 - Rate limiting is process-local rather than shared across multiple application instances.
 - Crawl scope is intentionally restricted to the seed URL's exact origin.
-- Production deployment, distributed worker coordination, and large-scale performance benchmarking remain future work.
+- Production deployment and large-scale performance benchmarking remain future work.
 
 ## Development Status
 
