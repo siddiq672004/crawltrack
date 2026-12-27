@@ -39,7 +39,7 @@ async def run_worker(
             if job is None:
                 raise ValueError("Crawl job not found")
 
-            if job.status in {"completed", "failed"}:
+            if job.status in {"completed", "failed", "paused"}:
                 return processed_count
 
         if stop_event is None:

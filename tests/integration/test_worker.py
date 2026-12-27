@@ -257,6 +257,54 @@ async def test_worker_stops_before_claiming_work_when_shutdown_requested() -> No
 
 
 @pytest.mark.asyncio
+async def test_worker_stops_when_job_is_paused() -> None:
+    seed_url = "https://paused-worker-test.example/"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job.status = "paused"
+        job_id = job.id
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            request=request,
+            text="User-agent: *\nAllow: /",
+        )
+    )
+
+    try:
+        async with HTTPFetcher(transport=transport) as fetcher:
+            robots_checker = RobotsChecker(fetcher)
+
+            processed_count = await asyncio.wait_for(
+                run_worker(
+                    job_id,
+                    fetcher,
+                    robots_checker,
+                    idle_poll_interval=0.01,
+                ),
+                timeout=2,
+            )
+
+        async with AsyncSessionFactory() as session:
+            queue_entry = await session.scalar(
+                select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
+            )
+
+            assert queue_entry is not None
+            assert queue_entry.status == "pending"
+            assert queue_entry.attempts == 0
+            assert processed_count == 0
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id))
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
 async def test_worker_finishes_active_url_after_shutdown_requested() -> None:
     test_id = uuid.uuid4().hex
     seed_url = f"https://{test_id}.example.com/"

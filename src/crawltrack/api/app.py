@@ -20,6 +20,7 @@ app = FastAPI(
     description="An asynchronous web crawling and change-detection engine.",
     version="0.1.0",
 )
+_active_crawl_jobs: set[UUID] = set()
 
 
 async def execute_crawl_job(
@@ -37,6 +38,15 @@ async def execute_crawl_job(
             fetcher=fetcher,
             robots_checker=robots_checker,
         )
+
+
+async def run_crawl_job_background(job_id: UUID) -> None:
+    """Run a crawl job and always release its active-job registration."""
+
+    try:
+        await execute_crawl_job(job_id)
+    finally:
+        _active_crawl_jobs.discard(job_id)
 
 
 @app.get("/health")
@@ -91,7 +101,7 @@ async def start_crawl_job(
 ) -> CrawlJobResponse:
     async with AsyncSessionFactory() as session, session.begin():
         result = await session.execute(
-            select(CrawlJob).where(CrawlJob.id == job_id).with_for_update(key_share=True)
+            select(CrawlJob).where(CrawlJob.id == job_id).with_for_update()
         )
         job = result.scalar_one_or_none()
 
@@ -112,7 +122,85 @@ async def start_crawl_job(
 
         response = CrawlJobResponse.model_validate(job)
 
-    background_tasks.add_task(execute_crawl_job, job_id)
+    _active_crawl_jobs.add(job_id)
+    background_tasks.add_task(run_crawl_job_background, job_id)
+
+    return response
+
+
+@app.post(
+    "/jobs/{job_id}/pause",
+    response_model=CrawlJobResponse,
+)
+async def pause_crawl_job(job_id: UUID) -> CrawlJobResponse:
+    """Pause a running crawl job."""
+
+    async with AsyncSessionFactory() as session, session.begin():
+        result = await session.execute(
+            select(CrawlJob).where(CrawlJob.id == job_id).with_for_update()
+        )
+        job = result.scalar_one_or_none()
+
+        if job is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Crawl job not found",
+            )
+
+        if job.status != "running":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Only running crawl jobs can be paused",
+            )
+
+        job.status = "paused"
+        await session.flush()
+
+        return CrawlJobResponse.model_validate(job)
+
+
+@app.post(
+    "/jobs/{job_id}/resume",
+    response_model=CrawlJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def resume_crawl_job(
+    job_id: UUID,
+    background_tasks: BackgroundTasks,
+) -> CrawlJobResponse:
+    """Resume a paused crawl job."""
+
+    async with AsyncSessionFactory() as session, session.begin():
+        result = await session.execute(
+            select(CrawlJob).where(CrawlJob.id == job_id).with_for_update()
+        )
+        job = result.scalar_one_or_none()
+
+        if job is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Crawl job not found",
+            )
+
+        if job.status != "paused":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Only paused crawl jobs can be resumed",
+            )
+
+        if job_id in _active_crawl_jobs:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Crawl job workers are still shutting down",
+            )
+
+        job.status = "running"
+        await session.flush()
+
+        response = CrawlJobResponse.model_validate(job)
+
+    _active_crawl_jobs.add(job_id)
+    background_tasks.add_task(run_crawl_job_background, job_id)
 
     return response
 

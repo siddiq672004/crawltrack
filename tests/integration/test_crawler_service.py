@@ -30,6 +30,46 @@ from crawltrack.storage.repositories import add_url_to_job, register_url
 
 
 @pytest.mark.asyncio
+async def test_claim_url_does_not_claim_when_job_is_paused() -> None:
+    seed_url = "https://paused-claim-test.example.com"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job.status = "paused"
+        job_id = job.id
+
+        queue_result = await session.execute(
+            select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
+        )
+        queue_entry = queue_result.scalar_one()
+        original_retry_time = datetime.now(UTC) - timedelta(seconds=10)
+        queue_entry.next_retry_at = original_retry_time
+
+    try:
+        result = await crawler_service.claim_url(job_id)
+
+        assert result is None
+
+        async with AsyncSessionFactory() as session:
+            queue_result = await session.execute(
+                select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
+            )
+            queue_entry = queue_result.scalar_one()
+
+            assert queue_entry.status == "pending"
+            assert queue_entry.attempts == 0
+            assert queue_entry.lease_token is None
+            assert queue_entry.lease_expires_at is None
+            assert queue_entry.next_retry_at == original_retry_time
+
+    finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id))
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url == seed_url))
+
+
+@pytest.mark.asyncio
 async def test_process_next_url_success() -> None:
     test_id = uuid.uuid4().hex
 

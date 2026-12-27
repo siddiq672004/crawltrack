@@ -31,6 +31,10 @@ from crawltrack.storage.page_repository import save_page
 from crawltrack.storage.repositories import add_url_to_job, register_url
 
 
+class _JobPaused(Exception):
+    """Signal that a URL claim must be rolled back because the job is paused."""
+
+
 @dataclass(frozen=True, slots=True)
 class ClaimedURL:
     """Information needed to process a claimed URL."""
@@ -43,39 +47,49 @@ class ClaimedURL:
 
 
 async def claim_url(job_id: uuid.UUID) -> ClaimedURL | None:
-    """Claim the next eligible URL and return its details."""
+    """Claim a URL only when its crawl job is not paused."""
 
     async with AsyncSessionFactory() as session, session.begin():
-        job_url = await claim_next_url(session, job_id)
+        try:
+            async with session.begin_nested():
+                job_url = await claim_next_url(session, job_id)
 
-        if job_url is None:
-            job = await session.get(CrawlJob, job_id)
+                if job_url is None:
+                    job = await session.get(CrawlJob, job_id)
 
-            if job is not None and job.status == "running":
-                await refresh_crawl_job_status(session, job_id)
+                    if job is not None and job.status == "running":
+                        await refresh_crawl_job_status(session, job_id)
+
+                    return None
+
+                if job_url.lease_token is None:
+                    raise ValueError("Claimed URL has no lease token")
+
+                url_record = await session.get(URL, job_url.url_id)
+
+                if url_record is None:
+                    raise ValueError("URL record not found")
+
+                job = await session.get(CrawlJob, job_id)
+
+                if job is None:
+                    raise ValueError("Crawl job not found")
+
+                job_status = await refresh_crawl_job_status(session, job_id)
+
+                if job_status == "paused":
+                    raise _JobPaused
+
+                claimed_url = ClaimedURL(
+                    job_url_id=job_url.id,
+                    url_id=url_record.id,
+                    url=url_record.normalized_url,
+                    lease_token=job_url.lease_token,
+                    seed_url=job.seed_url,
+                )
+
+        except _JobPaused:
             return None
-        if job_url.lease_token is None:
-            raise ValueError("Claimed URL has no lease token")
-
-        url_record = await session.get(URL, job_url.url_id)
-
-        if url_record is None:
-            raise ValueError("URL record not found")
-
-        job = await session.get(CrawlJob, job_id)
-
-        if job is None:
-            raise ValueError("Crawl job not found")
-
-        await refresh_crawl_job_status(session, job_id)
-
-        claimed_url = ClaimedURL(
-            job_url_id=job_url.id,
-            url_id=url_record.id,
-            url=url_record.normalized_url,
-            lease_token=job_url.lease_token,
-            seed_url=job.seed_url,
-        )
 
     return claimed_url
 
