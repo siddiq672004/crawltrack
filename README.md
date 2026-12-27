@@ -285,20 +285,20 @@ uv run python benchmarks/benchmark_workers.py --urls 1000 --workers 1 2 3 5 --ru
 The benchmark measures:
 
 - **Throughput:** Successfully completed URLs per second.
-- **Average latency:** Mean time spent processing a URL.
-- **P50 latency:** Median URL processing time.
-- **P95 latency:** 95th-percentile URL processing time.
+- **Average processing latency:** Mean duration of successful URL-processing operations, including queue claiming, robots checks, HTTP fetching, HTML parsing, database persistence, and lease coordination.
+- **P50 processing latency:** Median duration of successful URL-processing operations.
+- **P95 processing latency:** 95th-percentile duration of successful URL-processing operations.
 
 ### Benchmark Results
 
-Results from a local synthetic benchmark using 1,000 URLs and 3 repetitions per worker configuration:
+Results from a local synthetic benchmark using 1,000 URLs and 3 repetitions per worker configuration. Values represent the median across the three runs.
 
-| Workers | Throughput (URLs/sec) | Average latency (ms) | P50 (ms) | P95 (ms) |
+| Workers | Throughput (URLs/sec) | Average processing latency (ms) | P50 processing latency (ms) | P95 processing latency (ms) |
 |---:|---:|---:|---:|---:|
-| 1 | 46.56 | 21.47 | 20.53 | 30.23 |
-| 2 | 69.41 | 28.66 | 27.50 | 38.59 |
-| 3 | 69.61 | 40.03 | 37.99 | 55.24 |
-| 5 | 72.50 | 63.79 | 62.10 | 83.50 |
+| 1 | 56.05 | 17.83 | 17.48 | 19.90 |
+| 2 | 72.98 | 27.39 | 26.23 | 37.21 |
+| 3 | 70.58 | 39.45 | 37.68 | 52.22 |
+| 5 | 74.66 | 61.86 | 61.29 | 79.96 |
 
 ### Methodology and Limitations
 
@@ -307,6 +307,7 @@ Results from a local synthetic benchmark using 1,000 URLs and 3 repetitions per 
 - Disables per-domain request delays for benchmarking.
 - Excludes job setup and cleanup time from crawl duration.
 - Reports the median of three benchmark runs for each worker configuration.
+- Uses only three repetitions per worker configuration; results are indicative and may vary between runs.
 
 These results represent local synthetic workloads, not production internet-crawling performance. Actual throughput depends on network latency, target-server response times, database resources, and rate limits. Increasing worker count can improve throughput while also increasing processing latency.
 
