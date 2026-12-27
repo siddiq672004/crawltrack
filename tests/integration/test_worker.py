@@ -4,9 +4,11 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from fastapi import BackgroundTasks
 from sqlalchemy import delete, select
 
-from crawltrack.api.app import pause_crawl_job
+import crawltrack.api.app as api_module
+from crawltrack.api.app import pause_crawl_job, resume_crawl_job
 from crawltrack.core.job_service import create_crawl_job_with_seed
 from crawltrack.crawler import worker as worker_service
 from crawltrack.crawler.http_client import HTTPFetcher
@@ -799,3 +801,122 @@ async def test_run_workers_cancels_other_workers_on_unexpected_error(
     assert str(exc_info.value.exceptions[0]) == "Unexpected worker failure"
     assert other_worker_started.is_set()
     assert other_worker_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_resume_crawl_job_processes_only_pending_urls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+    urls = [
+        seed_url,
+        f"https://{test_id}.example.com/page-1",
+        f"https://{test_id}.example.com/page-2",
+        f"https://{test_id}.example.com/page-3",
+    ]
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+        job.status = "paused"
+
+        for url in urls[1:]:
+            url_record = await register_url(session, url)
+            await add_url_to_job(session, job_id, url_record.id)
+
+        result = await session.execute(
+            select(CrawlJobURL)
+            .join(URL, URL.id == CrawlJobURL.url_id)
+            .where(
+                CrawlJobURL.crawl_job_id == job_id,
+                URL.normalized_url.in_(urls[:2]),
+            )
+        )
+        previously_completed = result.scalars().all()
+
+        assert len(previously_completed) == 2
+
+        for entry in previously_completed:
+            entry.status = "completed"
+            entry.attempts = 1
+
+    fetched_paths: list[str] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(
+                200,
+                request=request,
+                text="User-agent: *\nAllow: /",
+            )
+
+        fetched_paths.append(request.url.path)
+
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"Content-Type": "text/html"},
+            text="<html><head><title>Test</title></head><body>Page</body></html>",
+        )
+
+    async def mocked_execute_crawl_job(
+        resumed_job_id: uuid.UUID,
+        worker_count: int = 3,
+    ) -> int:
+        async with HTTPFetcher(
+            transport=httpx.MockTransport(mock_handler),
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            checker = RobotsChecker(fetcher)
+
+            return await run_workers(
+                resumed_job_id,
+                worker_count=2,
+                fetcher=fetcher,
+                robots_checker=checker,
+                idle_poll_interval=0.01,
+            )
+
+    monkeypatch.setattr(
+        api_module,
+        "execute_crawl_job",
+        mocked_execute_crawl_job,
+    )
+
+    background_tasks = BackgroundTasks()
+
+    try:
+        response = await resume_crawl_job(job_id, background_tasks)
+
+        assert response.status == "running"
+        assert job_id in api_module._active_crawl_jobs
+
+        await asyncio.wait_for(background_tasks(), timeout=10)
+
+        assert sorted(fetched_paths) == ["/page-2", "/page-3"]
+
+        async with AsyncSessionFactory() as session:
+            job = await session.get(CrawlJob, job_id)
+
+            assert job is not None
+            assert job.status == "completed"
+
+            result = await session.execute(
+                select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
+            )
+            entries = result.scalars().all()
+
+            assert len(entries) == 4
+            assert all(entry.status == "completed" for entry in entries)
+            assert all(entry.attempts == 1 for entry in entries)
+            assert all(entry.lease_token is None for entry in entries)
+
+        assert job_id not in api_module._active_crawl_jobs
+
+    finally:
+        api_module._active_crawl_jobs.discard(job_id)
+
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url.in_(urls)))
