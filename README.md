@@ -257,13 +257,13 @@ uv run pytest -q
 Run linting:
 
 ```bash
-uv run ruff check src tests migrations
+uv run ruff check src tests migrations benchmarks
 ```
 
 Check formatting:
 
 ```bash
-uv run ruff format --check src tests migrations
+uv run ruff format --check src tests migrations benchmarks
 ```
 
 Run static type checking:
@@ -274,12 +274,18 @@ uv run mypy src
 
 ## Performance Benchmarking
 
-CrawlTrack includes a worker-throughput benchmark that measures URL processing performance using a real PostgreSQL-backed queue and a mocked HTTP transport.
+CrawlTrack includes a worker-throughput benchmark that measures URL processing performance using a real PostgreSQL-backed queue. It supports two HTTP transport modes.
 
-Run the benchmark:
+Run the synthetic benchmark using HTTPX `MockTransport`:
 
 ```bash
 uv run python benchmarks/benchmark_workers.py --urls 1000 --workers 1 2 3 5 --runs 3
+```
+
+Run the local TCP benchmark using a controlled HTTP server on loopback:
+
+```bash
+uv run python benchmarks/benchmark_workers.py --urls 100 --workers 1 2 3 5 --runs 3 --transport local
 ```
 
 The benchmark measures:
@@ -289,7 +295,7 @@ The benchmark measures:
 - **P50 processing latency:** Median duration of successful URL-processing operations.
 - **P95 processing latency:** 95th-percentile duration of successful URL-processing operations.
 
-### Benchmark Results
+### Synthetic Benchmark Results
 
 Results from a local synthetic benchmark using 1,000 URLs and 3 repetitions per worker configuration. Values represent the median across the three runs.
 
@@ -300,16 +306,28 @@ Results from a local synthetic benchmark using 1,000 URLs and 3 repetitions per 
 | 3 | 70.58 | 39.45 | 37.68 | 52.22 |
 | 5 | 74.66 | 61.86 | 61.29 | 79.96 |
 
+### Local TCP Benchmark Results
+
+Results from a controlled local HTTP server using real TCP connections, PostgreSQL queue operations, 100 URLs, and 3 repetitions per worker configuration. Values represent the median across the three runs.
+
+| Workers | Throughput (URLs/sec) | Average processing latency (ms) | P50 processing latency (ms) | P95 processing latency (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 52.54 | 18.98 | 18.27 | 22.47 |
+| 2 | 75.28 | 26.38 | 26.18 | 30.25 |
+| 3 | 42.69 | 39.71 | 38.11 | 46.26 |
+| 5 | 45.26 | 59.11 | 58.17 | 66.85 |
+
 ### Methodology and Limitations
 
 - Uses PostgreSQL for actual queue operations, worker coordination, and persistence.
-- Uses HTTPX `MockTransport` to serve synthetic HTML pages without external network requests.
-- Disables per-domain request delays for benchmarking.
+- The synthetic mode uses HTTPX `MockTransport` and does not establish real TCP connections.
+- The local mode uses a controlled HTTP server bound to loopback and establishes real TCP connections. A test-only resolver permits this local destination without weakening the production SSRF protections.
+- Both modes disable per-domain request delays for benchmarking.
 - Excludes job setup and cleanup time from crawl duration.
 - Reports the median of three benchmark runs for each worker configuration.
 - Uses only three repetitions per worker configuration; results are indicative and may vary between runs.
 
-These results represent local synthetic workloads, not production internet-crawling performance. Actual throughput depends on network latency, target-server response times, database resources, and rate limits. Increasing worker count can improve throughput while also increasing processing latency.
+Neither benchmark represents production internet-crawling performance. The local TCP benchmark measures local networking and database-backed worker processing, not external network latency or real target-server behaviour. Actual throughput depends on network latency, target-server response times, database resources, and rate limits. Increasing worker count can improve throughput while also increasing processing latency.
 
 ## Database Migrations
 

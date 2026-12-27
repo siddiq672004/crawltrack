@@ -14,6 +14,7 @@ from crawltrack.crawler import worker as worker_service
 from crawltrack.crawler.http_client import HTTPFetcher
 from crawltrack.crawler.rate_limiter import DomainRateLimiter
 from crawltrack.crawler.robots import RobotsChecker
+from crawltrack.crawler.safe_transport import SafeHTTPTransport
 from crawltrack.storage.database import AsyncSessionFactory
 from crawltrack.storage.models import URL, CrawlJob, CrawlJobURL
 from crawltrack.storage.repositories import add_url_to_job, register_url
@@ -57,16 +58,89 @@ def create_mock_handler() -> Callable[[httpx.Request], httpx.Response]:
     return handler
 
 
+async def handle_local_http_client(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+) -> None:
+    """Serve benchmark responses over a real local TCP connection."""
+
+    try:
+        while True:
+            request_line = await reader.readline()
+
+            if not request_line:
+                break
+
+            request_parts = request_line.decode().split()
+
+            if len(request_parts) != 3:
+                break
+
+            method, path, _ = request_parts
+
+            while True:
+                header_line = await reader.readline()
+
+                if header_line == b"\r\n":
+                    break
+
+                if not header_line:
+                    return
+
+            if method != "GET":
+                break
+
+            if path == "/robots.txt":
+                body = b"User-agent: *\nAllow: /"
+                content_type = "text/plain"
+            else:
+                body = SYNTHETIC_HTML.encode("utf-8")
+                content_type = "text/html; charset=utf-8"
+
+            response = (
+                b"HTTP/1.1 200 OK\r\n"
+                + f"Content-Type: {content_type}\r\n".encode()
+                + f"Content-Length: {len(body)}\r\n".encode()
+                + b"Connection: keep-alive\r\n"
+                + b"\r\n"
+                + body
+            )
+
+            writer.write(response)
+            await writer.drain()
+
+    except (ConnectionError, asyncio.IncompleteReadError):
+        pass
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def start_local_http_server() -> tuple[asyncio.AbstractServer, int]:
+    """Start a local HTTP server and return its server and assigned port."""
+
+    server = await asyncio.start_server(
+        handle_local_http_client,
+        host="127.0.0.1",
+        port=0,
+    )
+
+    port = server.sockets[0].getsockname()[1]
+
+    return server, port
+
+
 async def prepare_benchmark_job(
     url_count: int,
-    hostname: str,
-) -> uuid.UUID:
-    """Create a crawl job containing a fixed number of URLs."""
+    base_url: str,
+) -> tuple[uuid.UUID, list[uuid.UUID]]:
+    """Create a crawl job and return its ID and associated URL IDs."""
 
     if url_count <= 0:
         raise ValueError("URL count must be positive")
 
-    seed_url = f"https://{hostname}/page-0"
+    base_url = base_url.rstrip("/")
+    seed_url = f"{base_url}/page-0"
 
     async with AsyncSessionFactory() as session, session.begin():
         job = await create_crawl_job_with_seed(session, seed_url)
@@ -74,23 +148,30 @@ async def prepare_benchmark_job(
         for index in range(1, url_count):
             url = await register_url(
                 session,
-                f"https://{hostname}/page-{index}",
+                f"{base_url}/page-{index}",
             )
             await add_url_to_job(session, job.id, url.id)
 
-        return job.id
+        result = await session.execute(
+            select(CrawlJobURL.url_id).where(CrawlJobURL.crawl_job_id == job.id)
+        )
+
+        url_ids = list(result.scalars().all())
+
+        return job.id, url_ids
 
 
 async def cleanup_benchmark_job(
     job_id: uuid.UUID,
-    hostname: str,
+    url_ids: list[uuid.UUID],
 ) -> None:
-    """Remove benchmark job data after a run."""
+    """Remove benchmark job data without deleting URLs used by other jobs."""
 
     async with AsyncSessionFactory() as session, session.begin():
         await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
 
-        await session.execute(delete(URL).where(URL.domain == hostname))
+        if url_ids:
+            await session.execute(delete(URL).where(URL.id.in_(url_ids)).where(~URL.jobs.any()))
 
 
 async def measure_worker_latency(
@@ -148,15 +229,36 @@ async def count_completed_urls(job_id: uuid.UUID) -> int:
 async def run_benchmark(
     url_count: int,
     worker_count: int,
+    transport_mode: str = "mock",
 ) -> dict[str, float]:
-    """Run one benchmark using a real PostgreSQL queue and mock HTTP."""
+    """Run one benchmark using PostgreSQL and the selected HTTP transport."""
 
-    hostname = f"{uuid.uuid4().hex}.benchmark.example.com"
-    job_id = await prepare_benchmark_job(url_count, hostname)
+    server: asyncio.AbstractServer | None = None
+    job_id: uuid.UUID | None = None
+    url_ids: list[uuid.UUID] = []
 
     try:
+        if transport_mode == "local":
+            server, port = await start_local_http_server()
+            base_url = f"http://localhost:{port}"
+        else:
+            base_url = f"https://{uuid.uuid4().hex}.benchmark.example.com"
+
+        job_id, url_ids = await prepare_benchmark_job(url_count, base_url)
+        if transport_mode == "local":
+
+            async def local_resolver(host: str, resolved_port: int) -> list[str]:
+                if host != "localhost" or resolved_port != port:
+                    raise ValueError(f"Unexpected benchmark destination: {host}:{resolved_port}")
+
+                return ["127.0.0.1"]
+
+            http_transport = SafeHTTPTransport(resolver=local_resolver)
+        else:
+            http_transport = httpx.MockTransport(create_mock_handler())
+
         async with HTTPFetcher(
-            transport=httpx.MockTransport(create_mock_handler()),
+            transport=http_transport,
             rate_limiter=DomainRateLimiter(min_interval=0),
         ) as fetcher:
             robots_checker = RobotsChecker(fetcher)
@@ -188,7 +290,13 @@ async def run_benchmark(
             "p95_latency": sorted(latencies)[math.ceil(len(latencies) * 0.95) - 1],
         }
     finally:
-        await cleanup_benchmark_job(job_id, hostname)
+        try:
+            if job_id is not None:
+                await cleanup_benchmark_job(job_id, url_ids)
+        finally:
+            if server is not None:
+                server.close()
+                await server.wait_closed()
 
 
 async def main() -> None:
@@ -212,7 +320,12 @@ async def main() -> None:
         default=3,
         help="Number of repetitions per worker count (default: 3).",
     )
-
+    parser.add_argument(
+        "--transport",
+        choices=("mock", "local"),
+        default="mock",
+        help="HTTP transport to benchmark: mock or local TCP (default: mock).",
+    )
     args = parser.parse_args()
     if args.urls <= 0:
         parser.error("--urls must be greater than zero")
@@ -235,7 +348,11 @@ async def main() -> None:
 
         for run_number in range(1, args.runs + 1):
             print(f"\nRunning {worker_count} workers (run {run_number}/{args.runs})...")
-            result = await run_benchmark(args.urls, worker_count)
+            result = await run_benchmark(
+                args.urls,
+                worker_count,
+                args.transport,
+            )
             results.append(result)
 
         median_duration = statistics.median(result["duration"] for result in results)
