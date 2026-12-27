@@ -214,6 +214,134 @@ async def test_multiple_workers_process_same_job() -> None:
 
 
 @pytest.mark.asyncio
+async def test_multiple_workers_finish_active_urls_after_job_is_paused() -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+    urls = [
+        seed_url,
+        f"https://{test_id}.example.com/page-1",
+        f"https://{test_id}.example.com/page-2",
+        f"https://{test_id}.example.com/page-3",
+    ]
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job_id = job.id
+        job.status = "running"
+
+        for url in urls[1:]:
+            url_record = await register_url(session, url)
+            await add_url_to_job(session, job_id, url_record.id)
+
+    active_fetches = 0
+    two_fetches_started = asyncio.Event()
+    release_fetches = asyncio.Event()
+    fetched_paths: set[str] = set()
+
+    async def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_fetches
+
+        if request.url.path == "/robots.txt":
+            return httpx.Response(
+                200,
+                request=request,
+                text="User-agent: *\nAllow: /",
+            )
+
+        active_fetches += 1
+        fetched_paths.add(request.url.path)
+
+        if active_fetches == 2:
+            two_fetches_started.set()
+
+        try:
+            await release_fetches.wait()
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"Content-Type": "text/html"},
+                text="<html><head><title>Test</title></head><body>Page</body></html>",
+            )
+        finally:
+            active_fetches -= 1
+
+    class BlockingMockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(
+            self,
+            request: httpx.Request,
+        ) -> httpx.Response:
+            return await mock_handler(request)
+
+    workers_task = None
+
+    try:
+        async with HTTPFetcher(
+            transport=BlockingMockTransport(),
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            checker = RobotsChecker(fetcher)
+
+            workers_task = asyncio.create_task(
+                run_workers(
+                    job_id,
+                    worker_count=2,
+                    fetcher=fetcher,
+                    robots_checker=checker,
+                    idle_poll_interval=0.01,
+                )
+            )
+
+            await asyncio.wait_for(two_fetches_started.wait(), timeout=5)
+
+            pause_response = await pause_crawl_job(job_id)
+            assert pause_response.status == "paused"
+
+            assert len(fetched_paths) == 2
+
+            release_fetches.set()
+
+            processed_count = await asyncio.wait_for(
+                workers_task,
+                timeout=10,
+            )
+
+        assert processed_count == 2
+
+        async with AsyncSessionFactory() as session:
+            job = await session.get(CrawlJob, job_id)
+
+            assert job is not None
+            assert job.status == "paused"
+
+            queue_result = await session.execute(
+                select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
+            )
+            entries = queue_result.scalars().all()
+
+            assert len(entries) == 4
+
+            completed_entries = [entry for entry in entries if entry.status == "completed"]
+            pending_entries = [entry for entry in entries if entry.status == "pending"]
+
+            assert len(completed_entries) == 2
+            assert len(pending_entries) == 2
+            assert all(entry.attempts == 1 for entry in completed_entries)
+            assert all(entry.attempts == 0 for entry in pending_entries)
+            assert all(entry.lease_token is None for entry in entries)
+
+    finally:
+        release_fetches.set()
+
+        if workers_task is not None and not workers_task.done():
+            workers_task.cancel()
+            await asyncio.gather(workers_task, return_exceptions=True)
+
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(delete(URL).where(URL.normalized_url.in_(urls)))
+
+
+@pytest.mark.asyncio
 async def test_worker_stops_before_claiming_work_when_shutdown_requested() -> None:
     stop_event = asyncio.Event()
     stop_event.set()
