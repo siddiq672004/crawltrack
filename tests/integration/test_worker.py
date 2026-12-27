@@ -6,6 +6,7 @@ import httpx
 import pytest
 from sqlalchemy import delete, select
 
+from crawltrack.api.app import pause_crawl_job
 from crawltrack.core.job_service import create_crawl_job_with_seed
 from crawltrack.crawler import worker as worker_service
 from crawltrack.crawler.http_client import HTTPFetcher
@@ -400,6 +401,104 @@ async def test_worker_finishes_active_url_after_shutdown_requested() -> None:
             assert processed_count == 1
 
     finally:
+        async with AsyncSessionFactory() as session, session.begin():
+            await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
+            await session.execute(
+                delete(URL).where(URL.normalized_url.in_([seed_url, pending_url]))
+            )
+
+
+@pytest.mark.asyncio
+async def test_worker_finishes_active_url_after_job_is_paused() -> None:
+    test_id = uuid.uuid4().hex
+    seed_url = f"https://{test_id}.example.com/"
+    pending_url = f"https://{test_id}.example.com/pending"
+
+    async with AsyncSessionFactory() as session, session.begin():
+        job = await create_crawl_job_with_seed(session, seed_url)
+        job.status = "running"
+        job_id = job.id
+
+        pending_record = await register_url(session, pending_url)
+        await add_url_to_job(session, job_id, pending_record.id)
+
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+    fetched_paths: list[str] = []
+
+    async def mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(
+                200,
+                request=request,
+                text="User-agent: *\nAllow: /",
+            )
+
+        fetched_paths.append(request.url.path)
+        fetch_started.set()
+        await release_fetch.wait()
+
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"Content-Type": "text/html"},
+            text="<html><head><title>Test</title></head><body>Page</body></html>",
+        )
+
+    try:
+        async with HTTPFetcher(
+            transport=httpx.MockTransport(mock_handler),
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            checker = RobotsChecker(fetcher)
+
+            worker_task = asyncio.create_task(
+                run_worker(
+                    job_id,
+                    fetcher,
+                    checker,
+                    idle_poll_interval=0.01,
+                )
+            )
+
+            await asyncio.wait_for(fetch_started.wait(), timeout=5)
+
+            pause_response = await pause_crawl_job(job_id)
+            assert pause_response.status == "paused"
+
+            release_fetch.set()
+            processed_count = await asyncio.wait_for(worker_task, timeout=5)
+
+        async with AsyncSessionFactory() as session:
+            entries_result = await session.execute(
+                select(CrawlJobURL).where(CrawlJobURL.crawl_job_id == job_id)
+            )
+            entries = entries_result.scalars().all()
+
+            statuses = {entry.url_id: entry.status for entry in entries}
+
+            seed_record = await session.scalar(select(URL).where(URL.normalized_url == seed_url))
+            pending_record = await session.scalar(
+                select(URL).where(URL.normalized_url == pending_url)
+            )
+            job = await session.get(CrawlJob, job_id)
+
+            assert seed_record is not None
+            assert pending_record is not None
+            assert job is not None
+
+            assert job.status == "paused"
+            assert len(fetched_paths) == 1
+
+            active_record = seed_record if fetched_paths[0] == "/" else pending_record
+            other_record = pending_record if active_record is seed_record else seed_record
+
+            assert statuses[active_record.id] == "completed"
+            assert statuses[other_record.id] == "pending"
+            assert processed_count == 1
+
+    finally:
+        release_fetch.set()
         async with AsyncSessionFactory() as session, session.begin():
             await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
             await session.execute(
