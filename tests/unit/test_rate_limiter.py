@@ -75,3 +75,34 @@ async def test_invalid_url_is_rejected() -> None:
 def test_negative_interval_is_rejected() -> None:
     with pytest.raises(ValueError):
         DomainRateLimiter(min_interval=-1)
+
+
+@pytest.mark.asyncio
+async def test_default_port_and_implicit_port_share_rate_limit() -> None:
+    limiter = DomainRateLimiter(min_interval=0.1)
+
+    start = time.monotonic()
+
+    await limiter.wait("https://example.com/first")
+    await limiter.wait("https://example.com:443/second")
+
+    elapsed = time.monotonic() - start
+
+    assert elapsed >= 0.09
+
+
+@pytest.mark.asyncio
+async def test_invalid_port_is_rejected() -> None:
+    limiter = DomainRateLimiter()
+
+    with pytest.raises(ValueError):
+        await limiter.wait("https://example.com:abc/")
+
+
+@pytest.mark.parametrize(
+    "interval",
+    [-1, float("inf"), float("-inf"), float("nan")],
+)
+def test_invalid_intervals_are_rejected(interval: float) -> None:
+    with pytest.raises(ValueError):
+        DomainRateLimiter(min_interval=interval)
