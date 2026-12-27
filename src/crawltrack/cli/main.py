@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import logging
 import signal
 from uuid import UUID
 
@@ -222,6 +223,12 @@ async def run_crawl_job(job_id: UUID) -> None:
 
 def main() -> None:
     """CLI entry point."""
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 
     parser = build_parser()
     args = parser.parse_args()

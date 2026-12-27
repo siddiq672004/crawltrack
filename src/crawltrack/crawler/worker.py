@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import uuid
 
 from crawltrack.crawler.http_client import HTTPFetcher
@@ -6,6 +7,8 @@ from crawltrack.crawler.robots import RobotsChecker
 from crawltrack.crawler.service import process_next_url
 from crawltrack.storage.database import AsyncSessionFactory
 from crawltrack.storage.models import CrawlJob
+
+logger = logging.getLogger(__name__)
 
 
 async def run_worker(
@@ -21,7 +24,7 @@ async def run_worker(
         raise ValueError("idle_poll_interval must be positive")
 
     processed_count = 0
-
+    logger.info("Worker started for crawl job %s", job_id)
     while stop_event is None or not stop_event.is_set():
         result = await process_next_url(
             job_id,
@@ -40,6 +43,12 @@ async def run_worker(
                 raise ValueError("Crawl job not found")
 
             if job.status in {"completed", "failed", "paused"}:
+                logger.info(
+                    "Worker stopped for crawl job %s: status=%s, processed=%s",
+                    job_id,
+                    job.status,
+                    processed_count,
+                )
                 return processed_count
 
         if stop_event is None:
@@ -53,6 +62,11 @@ async def run_worker(
             except TimeoutError:
                 pass
 
+    logger.info(
+        "Worker stopped for crawl job %s: shutdown requested, processed=%s",
+        job_id,
+        processed_count,
+    )
     return processed_count
 
 

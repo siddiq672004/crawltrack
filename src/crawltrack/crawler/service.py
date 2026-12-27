@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import uuid
 from dataclasses import dataclass
 from urllib.parse import urljoin
@@ -29,6 +30,8 @@ from crawltrack.storage.database import AsyncSessionFactory
 from crawltrack.storage.models import URL, CrawlJob
 from crawltrack.storage.page_repository import save_page
 from crawltrack.storage.repositories import add_url_to_job, register_url
+
+logger = logging.getLogger(__name__)
 
 
 class _JobPaused(Exception):
@@ -233,6 +236,13 @@ async def handle_fetch_failure(
     error: Exception,
 ) -> None:
     retryable = is_retryable_error(error)
+    logger.warning(
+        "URL fetch failed: job_id=%s job_url_id=%s retryable=%s error=%s",
+        job_id,
+        job_url_id,
+        retryable,
+        error,
+    )
 
     async with AsyncSessionFactory() as session, session.begin():
         if retryable:
@@ -272,6 +282,12 @@ async def handle_processing_failure(
     error: Exception,
 ) -> None:
     error_message = str(error) or type(error).__name__
+    logger.error(
+        "URL processing failed permanently: job_id=%s job_url_id=%s error=%s",
+        job_id,
+        job_url_id,
+        error_message,
+    )
 
     async with AsyncSessionFactory() as session, session.begin():
         await mark_url_failed(
@@ -460,7 +476,7 @@ async def process_claimed_url(
     try:
         parsed_page = parse_fetched_page(result)
 
-        await persist_page_and_complete(
+        content_changed = await persist_page_and_complete(
             job_id,
             claimed,
             result,
@@ -481,6 +497,12 @@ async def process_claimed_url(
 
         return False
 
+    logger.info(
+        "URL processed successfully: job_id=%s url=%s content_changed=%s",
+        job_id,
+        claimed.url,
+        content_changed,
+    )
     return True
 
 
@@ -495,6 +517,11 @@ async def process_next_url(
 
     if claimed is None:
         return None
+    logger.info(
+        "Claimed URL for processing: job_id=%s url=%s",
+        job_id,
+        claimed.url,
+    )
 
     processing_task = asyncio.create_task(
         process_claimed_url(
@@ -521,6 +548,12 @@ async def process_next_url(
         raise RuntimeError("URL lease heartbeat stopped unexpectedly")
 
     except LeaseLostError:
+        logger.warning(
+            "Worker lost URL lease: job_id=%s job_url_id=%s url=%s",
+            job_id,
+            claimed.job_url_id,
+            claimed.url,
+        )
         return False
 
     finally:
