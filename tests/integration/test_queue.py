@@ -14,11 +14,12 @@ from crawltrack.queue.repository import (
     mark_url_completed,
     mark_url_failed,
     mark_url_skipped,
+    recover_expired_leases,
     renew_url_lease,
     schedule_retry,
 )
 from crawltrack.storage.database import engine
-from crawltrack.storage.models import CrawlJobURL
+from crawltrack.storage.models import CrawlJob, CrawlJobURL
 
 
 @pytest_asyncio.fixture
@@ -101,7 +102,56 @@ async def test_concurrent_workers_claim_different_urls() -> None:
             await worker1.commit()
             await worker2.commit()
     finally:
-        # Remove the test job and its associated URLs.
+        async with AsyncSession(engine) as cleanup_session:
+            test_job = await cleanup_session.get(CrawlJob, job_id)
+            if test_job is not None:
+                await cleanup_session.delete(test_job)
+                await cleanup_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_workers_recover_expired_lease() -> None:
+    seed_url = f"https://{uuid.uuid4().hex}.example.com"
+
+    async with AsyncSession(engine, expire_on_commit=False) as setup_session:
+        job = await create_crawl_job_with_seed(setup_session, seed_url)
+        claimed = await claim_next_url(setup_session, job.id)
+
+        assert claimed is not None
+        assert claimed.lease_token is not None
+
+        job_id = job.id
+        job_url_id = claimed.id
+
+        claimed.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await setup_session.commit()
+
+    try:
+        async with (
+            AsyncSession(engine, expire_on_commit=False) as worker1,
+            AsyncSession(engine, expire_on_commit=False) as worker2,
+        ):
+            first_result, second_result = await asyncio.gather(
+                recover_expired_leases(worker1, job_id),
+                recover_expired_leases(worker2, job_id),
+            )
+
+            await worker1.commit()
+            await worker2.commit()
+
+        assert first_result + second_result == 1
+
+        async with AsyncSession(engine, expire_on_commit=False) as verification:
+            recovered = await verification.get(CrawlJobURL, job_url_id)
+
+            assert recovered is not None
+            assert recovered.status == "pending"
+            assert recovered.last_error == "Worker lease expired"
+            assert recovered.lease_token is None
+            assert recovered.lease_expires_at is None
+            assert recovered.next_retry_at is not None
+
+    finally:
         async with AsyncSession(engine) as cleanup_session:
             from crawltrack.storage.models import CrawlJob
 
