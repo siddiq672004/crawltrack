@@ -1,3 +1,4 @@
+import asyncio
 import socket
 
 import httpx
@@ -5,6 +6,7 @@ import pytest
 
 from crawltrack.crawler.http_client import HTTPFetcher, ResponseTooLargeError
 from crawltrack.crawler.rate_limiter import DomainRateLimiter
+from crawltrack.crawler.safe_transport import SafeHTTPTransport
 
 
 @pytest.mark.asyncio
@@ -276,3 +278,57 @@ async def test_fetch_robots_txt_rejects_response_over_size_limit() -> None:
     ) as fetcher:
         with pytest.raises(ResponseTooLargeError):
             await fetcher.fetch_robots_txt("https://example.com/robots.txt")
+
+
+@pytest.mark.asyncio
+async def test_fetch_uses_real_local_http_connection() -> None:
+    """Test HTTP fetching over a real TCP connection to a local server."""
+
+    async def handle_client(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+
+        body = b"<html><title>Local server</title></html>"
+        response = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/html\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode()
+            + b"Connection: close\r\n"
+            + b"\r\n"
+            + body
+        )
+
+        writer.write(response)
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(
+        handle_client,
+        host="127.0.0.1",
+        port=0,
+    )
+
+    try:
+        port = server.sockets[0].getsockname()[1]
+
+        async def local_resolver(host: str, port: int) -> list[str]:
+            assert host == "localhost"
+            return ["127.0.0.1"]
+
+        transport = SafeHTTPTransport(resolver=local_resolver)
+
+        async with HTTPFetcher(
+            transport=transport,
+            rate_limiter=DomainRateLimiter(min_interval=0),
+        ) as fetcher:
+            result = await fetcher.fetch(f"http://localhost:{port}/page")
+
+        assert result.status_code == 200
+        assert result.content == b"<html><title>Local server</title></html>"
+        assert result.headers["content-type"] == "text/html"
+    finally:
+        server.close()
+        await server.wait_closed()
