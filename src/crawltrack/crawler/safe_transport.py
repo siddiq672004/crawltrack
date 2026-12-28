@@ -34,7 +34,7 @@ def is_public_ip(address: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
 
-    return ip.is_global
+    return ip.is_global and not ip.is_multicast
 
 
 async def resolve_public_addresses(host: str, port: int) -> list[str]:

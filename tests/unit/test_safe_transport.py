@@ -399,3 +399,16 @@ async def test_resolver_rejects_mixed_public_and_private_addresses(
 
     with pytest.raises(ValueError, match="non-public IP"):
         await resolve_public_addresses("example.com", 443)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "224.0.0.1",
+        "239.255.255.250",
+        "ff02::1",
+        "ff05::1",
+    ],
+)
+def test_is_public_ip_rejects_multicast_addresses(address):
+    assert is_public_ip(address) is False
