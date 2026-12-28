@@ -11,7 +11,7 @@ CrawlTrack discovers and fetches web pages, extracts useful HTML metadata, detec
 - URL normalization and deduplication
 - Same-origin crawling restrictions
 - Robots.txt compliance using Protego
-- Per-domain request rate limiting
+- Per-origin request rate limiting
 - Retry handling with exponential backoff
 - Worker leases, heartbeat renewal, and expired-lease recovery
 - Concurrent queue claiming using PostgreSQL row-level locking
@@ -322,7 +322,7 @@ Results from a controlled local HTTP server using real TCP connections, PostgreS
 - Uses PostgreSQL for actual queue operations, worker coordination, and persistence.
 - The synthetic mode uses HTTPX `MockTransport` and does not establish real TCP connections.
 - The local mode uses a controlled HTTP server bound to loopback and establishes real TCP connections. A test-only resolver permits this local destination without weakening the production SSRF protections.
-- Both modes disable per-domain request delays for benchmarking.
+- Both modes disable per-origin request delays for benchmarking.
 - Excludes job setup and cleanup time from crawl duration.
 - Reports the median of three benchmark runs for each worker configuration.
 - Uses only three repetitions per worker configuration; results are indicative and may vary between runs.
@@ -359,6 +359,7 @@ CrawlTrack uses a persistent PostgreSQL-backed queue with the following mechanis
 - **Retry handling:** Retryable failures use exponential backoff with an initial delay of 5 seconds and a maximum of 3 attempts.
 - **Expired-lease recovery:** Abandoned queue entries become eligible for recovery.
 - **Ownership validation:** Workers cannot update queue entries using stale or expired lease tokens.
+- **Database integrity:** PostgreSQL check constraints prevent negative attempt counts and require lease tokens and expiration timestamps to be populated or cleared together.
 
 These mechanisms support concurrent processing and failure recovery without guaranteeing exactly-once execution.
 
@@ -371,7 +372,7 @@ CrawlTrack processes potentially untrusted URLs and implements several safeguard
 - **Redirect validation:** Checks redirect destinations before following them.
 - **Response-size limits:** Restricts HTTP response bodies to 5 MiB.
 - **Robots.txt compliance:** Checks crawling permissions before fetching pages.
-- **Rate limiting:** Controls request frequency per domain.
+- **Rate limiting:** Controls request frequency per origin.
 
 These safeguards reduce crawling risks but do not constitute a comprehensive security audit.
 
@@ -382,7 +383,12 @@ These safeguards reduce crawling risks but do not constitute a comprehensive sec
 - Rate limiting is process-local rather than shared across multiple application instances.
 - Crawl scope is intentionally restricted to the seed URL's exact origin.
 - Production deployment and large-scale performance benchmarking remain future work.
+- The REST API does not implement authentication or API-level rate limiting and should not be exposed directly to the public internet.
+- URL listing endpoints do not support pagination.
+- Crawl jobs do not enforce a maximum URL count or overall storage quota.
 
 ## Development Status
 
-CrawlTrack is an actively developed engineering project. Its current implementation includes the crawling engine, persistent queue, worker orchestration, API, CLI, and automated test coverage.
+CrawlTrack is a functional engineering project with an implemented crawling engine, persistent PostgreSQL queue, worker orchestration, REST API, CLI, automated tests, continuous integration, and controlled performance benchmarks.
+
+The current version is intended for local development and demonstration rather than production-scale deployment.
