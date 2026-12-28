@@ -97,14 +97,14 @@ async def claim_next_url(
     if job_url is None:
         return None
 
-    job_url.status = "running"
-    job_url.attempts += 1
-    job_url.lease_token = uuid.uuid4()
     database_time = await session.scalar(select(func.clock_timestamp()))
 
     if database_time is None:
         raise RuntimeError("Could not retrieve database time")
 
+    job_url.status = "running"
+    job_url.attempts += 1
+    job_url.lease_token = uuid.uuid4()
     job_url.lease_expires_at = database_time + timedelta(seconds=LEASE_DURATION_SECONDS)
     job_url.next_retry_at = None
 

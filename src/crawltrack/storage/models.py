@@ -92,6 +92,18 @@ class CrawlJobURL(Base):
             "status IN ('pending', 'running', 'completed', 'failed', 'skipped')",
             name="ck_crawl_job_urls_status",
         ),
+        CheckConstraint(
+            "attempts >= 0",
+            name="ck_crawl_job_urls_attempts_non_negative",
+        ),
+        CheckConstraint(
+            """
+            (lease_token IS NULL AND lease_expires_at IS NULL)
+            OR
+            (lease_token IS NOT NULL AND lease_expires_at IS NOT NULL)
+            """,
+            name="ck_crawl_job_urls_lease_fields_consistent",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
