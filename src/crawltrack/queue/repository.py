@@ -1,5 +1,5 @@
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -212,7 +212,11 @@ async def schedule_retry(
     else:
         delay = INITIAL_RETRY_DELAY_SECONDS * (2 ** (job_url.attempts - 1))
         job_url.status = "pending"
-        job_url.next_retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+        database_time = await session.scalar(select(func.clock_timestamp()))
+        if database_time is None:
+            raise RuntimeError("Could not retrieve database time")
+
+        job_url.next_retry_at = database_time + timedelta(seconds=delay)
 
     job_url.lease_token = None
     job_url.lease_expires_at = None
@@ -252,7 +256,11 @@ async def recover_expired_leases(
         else:
             delay = INITIAL_RETRY_DELAY_SECONDS * (2 ** (job_url.attempts - 1))
             job_url.status = "pending"
-            job_url.next_retry_at = datetime.now(UTC) + timedelta(seconds=delay)
+            database_time = await session.scalar(select(func.clock_timestamp()))
+            if database_time is None:
+                raise RuntimeError("Could not retrieve database time")
+
+            job_url.next_retry_at = database_time + timedelta(seconds=delay)
 
         job_url.lease_token = None
         job_url.lease_expires_at = None
