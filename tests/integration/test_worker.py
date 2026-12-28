@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 import crawltrack.api.app as api_module
 from crawltrack.api.app import pause_crawl_job, resume_crawl_job
 from crawltrack.core.job_service import create_crawl_job_with_seed
+from crawltrack.crawler import service as crawler_service
 from crawltrack.crawler import worker as worker_service
 from crawltrack.crawler.http_client import HTTPFetcher
 from crawltrack.crawler.rate_limiter import DomainRateLimiter
@@ -920,3 +921,61 @@ async def test_resume_crawl_job_processes_only_pending_urls(
         async with AsyncSessionFactory() as session, session.begin():
             await session.execute(delete(CrawlJob).where(CrawlJob.id == job_id))
             await session.execute(delete(URL).where(URL.normalized_url.in_(urls)))
+
+
+@pytest.mark.asyncio
+async def test_lost_lease_cancels_active_url_processing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    processing_started = asyncio.Event()
+    processing_cancelled = asyncio.Event()
+
+    async def fake_claim_url(job_id: uuid.UUID) -> crawler_service.ClaimedURL:
+        return crawler_service.ClaimedURL(
+            job_url_id=uuid.uuid4(),
+            url_id=uuid.uuid4(),
+            url="https://lease-loss.example.com/",
+            seed_url="https://lease-loss.example.com/",
+            lease_token=uuid.uuid4(),
+        )
+
+    async def fake_process_claimed_url(
+        *args: object,
+        **kwargs: object,
+    ) -> bool:
+        processing_started.set()
+
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            processing_cancelled.set()
+            raise
+
+        return True
+
+    async def fake_maintain_url_lease(
+        claimed: crawler_service.ClaimedURL,
+    ) -> None:
+        await processing_started.wait()
+        raise crawler_service.LeaseLostError("Worker lost ownership")
+
+    monkeypatch.setattr(crawler_service, "claim_url", fake_claim_url)
+    monkeypatch.setattr(
+        crawler_service,
+        "process_claimed_url",
+        fake_process_claimed_url,
+    )
+    monkeypatch.setattr(
+        crawler_service,
+        "maintain_url_lease",
+        fake_maintain_url_lease,
+    )
+
+    result = await crawler_service.process_next_url(
+        uuid.uuid4(),
+        fetcher=None,  # type: ignore[arg-type]
+    )
+
+    assert result is False
+    assert processing_started.is_set()
+    assert processing_cancelled.is_set()

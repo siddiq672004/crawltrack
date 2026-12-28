@@ -273,3 +273,12 @@ def test_start_nonexistent_crawl_job_returns_404() -> None:
     response = client.post("/jobs/00000000-0000-0000-0000-000000000000/run")
 
     assert response.status_code == 404
+
+
+def test_create_job_rejects_url_with_credentials() -> None:
+    response = client.post(
+        "/jobs",
+        json={"seed_url": "https://user:password@example.com/"},
+    )
+
+    assert response.status_code == 422
